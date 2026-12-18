@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env*
+uia-deps/
+*.log
+*.zip
+*.json
+*.jsonl
+*.db
+*.sqlite*
+*.png
+*.jpg
+exports/
