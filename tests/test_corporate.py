@@ -89,7 +89,7 @@ class SwitchTests(unittest.TestCase):
     def test_switch_one_click_then_match(self):
         for app in ("wxwork", "dingtalk"):
             data = dict(title="原会话", side=sidebar(app))
-            with patch.object(corp, "observe", side_effect=[data, data, {"title": "课程群（20）"}]), \
+            with patch.object(corp, "observe", side_effect=[data, data, dict(data, title="课程群（20）")]), \
                  patch.object(corp, "row_pixels", return_value=(1, 2)), \
                  patch.object(corp, "click_row") as click, \
                  patch.object(corp, "ChatView", return_value=view(app, "new")):
@@ -115,6 +115,16 @@ class SwitchTests(unittest.TestCase):
                 with self.assertRaisesRegex(MouseError, error):
                     corp.operate(view(), name)
                 click.assert_not_called()
+
+    def test_duplicate_after_click_is_unconfirmed(self):
+        data = dict(title="原会话", side=sidebar())
+        after = dict(title="课程群（20）", side=sidebar() + [line("课程群", 192, 404)])
+        with patch.object(corp, "observe", side_effect=[data, data, after]), \
+             patch.object(corp, "row_pixels"), patch.object(corp, "click_row") as click, \
+             patch.object(corp, "ChatView", return_value=view(header="new")), \
+             self.assertRaisesRegex(MouseError, "ambiguous_title"):
+            corp.operate(view(), "课程群")
+        click.assert_called_once()
 
     def test_wrong_header_stops_after_one_click(self):
         data = dict(title="原会话", side=sidebar())
@@ -208,12 +218,20 @@ class WindowAndHistoryTests(unittest.TestCase):
                  patch.object(corp, "run", return_value={"ok": True}) as direct, \
                  patch("wechat_history.run", return_value={"ok": True}) as history:
                 for op in ["list", "read", "check", "restore"]:
+                    direct.return_value = {"ok": True, **{
+                        "check": {"count": 1}, "read": {"title": "课程群", "lines": ["示例"]},
+                        "restore": {"verified": True, "window_after": "background"},
+                        "list": {"items": ["课程群"]}}[op]}
                     self.assertEqual(chat.main([app, op]), 0)
                     direct.assert_called_with(app, op, None, False)
+                direct.return_value = dict(ok=True, verified=True, title="课程群")
                 self.assertEqual(chat.main([app, "switch", "课程群", "--restore"]), 0)
                 direct.assert_called_with(app, "switch", "课程群", True)
+                history.return_value = dict(ok=True, title="课程群", lines=["作业"], count=1,
+                                            position_restored=True, stop="no_movement", pages_read=1,
+                                            initial_count=1, added=[], found=True, scanned_count=1)
                 self.assertEqual(chat.main([app, "search", "作业", "--pages", "10", "--all", "--restore"]), 0)
-                self.assertEqual(history.call_args.kwargs, dict(app=app, keyword="作业", scan_all=True))
+                self.assertEqual(history.call_args.kwargs, dict(app=app, keyword="作业", scan_all=True, expected=None))
                 self.assertEqual(history.call_args.args[2:], (10, True))
                 self.assertEqual(chat.main([app, "history"]), 0)
                 self.assertEqual(history.call_args.args[2:], (3, False))

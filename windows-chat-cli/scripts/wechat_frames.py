@@ -4,6 +4,7 @@ import ctypes as ct
 from ctypes import wintypes as wt
 from dataclasses import dataclass
 import time
+import os
 
 from wechat_restore import CORPORATE, supported_size
 
@@ -175,7 +176,9 @@ class ChatView:
         return snap
 
     def read(self):
-        if self.window.app in CORPORATE or self.window.was_hidden or self.window.was_minimized:
+        if (self.window.app in CORPORATE or self.node is None
+                or os.getenv("CHATBRIDGE_LOCAL_OCR") == "1"
+                or self.window.was_hidden or self.window.was_minimized):
             from corporate import observe
             return observe(self, "history-frame")
         try:

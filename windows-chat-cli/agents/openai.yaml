@@ -1,4 +1,4 @@
 interface:
-  display_name: "Windows 聊天读取"
-  short_description: "读取 QQ、飞书、微信、企业微信和钉钉桌面聊天，整理群通知与待办"
-  default_prompt: "使用 $windows-chat-cli 读取我指定的聊天，整理通知和截止日期。"
+  display_name: "ChatBridge 聊天读取"
+  short_description: "核对 QQ、飞书、微信、企业微信和钉钉会话，按授权读取、搜索和翻页"
+  default_prompt: "使用 $windows-chat-cli 核对我指定的会话，整理已加载的通知和截止日期，说明实际读取范围。"

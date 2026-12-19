@@ -11,7 +11,8 @@ import subprocess
 import time
 
 from agentmouse_client import MouseError, connected, controller
-from wechat_actions import compact, read_area, rows_for_sidebar, select_row, title_matches
+from wechat_actions import (compact, confirm_target, read_area, require_delivery,
+                            rows_for_sidebar, select_row, title_matches)
 from wechat_frames import ChatView, HistoryError, capture
 from wechat_restore import WeChatWindow
 
@@ -49,9 +50,9 @@ def extract(app, lines, operation):
     (left, top, right, bottom), (hx, hy) = LAYOUT[app]
     headers = [line for line in lines if abs(line["x"] - hx) < 22
                and abs(line["y"] - hy) <= 16 and line["height"] >= 17 and compact(line["text"])]
-    if len(headers) != 1:
+    if len(headers) != 1 and operation != "list":
         raise HistoryError("title_unconfirmed")
-    title = headers[0]["text"].strip()
+    title = headers[0]["text"].strip() if len(headers) == 1 else None
     sidebar_left, sidebar_right, name_left, name_right = {
         "wechat": (170, 450, 179, 220),
         "wxwork": (180, left, 188, 217),
@@ -61,7 +62,7 @@ def extract(app, lines, operation):
             and line["x"] + line["width"] <= sidebar_right and line["y"] >= 110]
     if not any(name_left <= l["x"] <= name_right for l in side):
         raise HistoryError("sidebar_layout_unconfirmed")
-    if operation == "sidebar":
+    if operation in ("sidebar", "list"):
         return dict(title=title, side=side)
     body = [line for line in lines if left <= line["x"] and line["x"] + line["width"] <= right
             and top <= line["y"] and line["y"] + line["height"] <= bottom
@@ -106,7 +107,7 @@ def interpret(app, size, image, operation):
     left, top, right, bottom = LAYOUT[app][0]
     # Restrict recognition to the panes needed for the operation. Sidebar mode
     # keeps the title but blanks the entire message pane, including the draft.
-    sidebar = operation == "sidebar"
+    sidebar = operation in ("sidebar", "list")
     limit = height if sidebar else bottom
     blank = b"\xff" * (4 * (right - left))
     rows = []
@@ -116,8 +117,13 @@ def interpret(app, size, image, operation):
         rows.append(image[start:start + 4 * (left if mask else right)] + (blank if mask else b""))
     lines = recognize(right, limit, b"".join(rows))
     result = extract(app, lines, operation)
-    if app == "dingtalk" and operation != "check":
-        result["title"] = ding_title(image, width)
+    if app == "dingtalk" and operation != "check" and result.get("title"):
+        try:
+            result["title"] = ding_title(image, width)
+        except HistoryError:
+            if operation != "list":
+                raise
+            result["title"] = None
     return result
 
 
@@ -125,6 +131,31 @@ def observe(view, operation):
     result = interpret(view.window.app, view.rect[2:], snapshot(view), operation)
     view.frame()
     return result
+
+
+def list_only(window, restore):
+    """The sidebar can be useful on the welcome screen, before any chat is open.
+
+    Validate a single, immutable frame. No chat actions use this weaker condition.
+    The body area is masked before OCR and no preview text is returned.
+    """
+    with window.opened(restore, brief=True):
+        view = ChatView(window, None, None)
+        if window.was_hidden or window.was_minimized:
+            time.sleep(.10)
+        if view._rect() != view.rect:
+            raise HistoryError("window_changed")
+        image = capture(window, *view.rect[2:], image=True)
+        if view._rect() != view.rect:
+            raise HistoryError("window_changed")
+    data = interpret(window.app, view.rect[2:], image, "list")
+    rows = sidebar_rows(window.app, data["side"])
+    window.verify_return()
+    names = [row["name"] for row in rows]
+    current = data["title"]
+    if current and sum(title_matches(current, name) for name in names) != 1:
+        current = None
+    return dict(current=current, count=len(names), items=names)
 
 
 def read_once(window, operation, restore):
@@ -150,9 +181,6 @@ def read_once(window, operation, restore):
     if brief:
         data = interpret(window.app, view.rect[2:], image, operation)
         window.verify_return()
-    if operation == "sidebar":
-        rows = sidebar_rows(window.app, data["side"])
-        return dict(current=data["title"], count=len(rows), items=[row["name"] for row in rows])
     return data
 
 
@@ -230,12 +258,12 @@ def ding_click(client, view, row, signature):
         raise MouseError("sidebar_moved")
     focus = active_focus(view.window.u)
     view.frame()
+    view.window.click_attempted = True
     receipt = client.call("click", windowId=str(view.window.hwnd),
                           observationId=data["observationId"], x=left + x, y=top + y,
                           verify=True, keepObservation=False)
-    if (receipt.get("foregroundUnchanged") is False or receipt.get("keyboardFocusUnchanged") is False
-            or receipt.get("buttonReleased") is not True or receipt.get("inputDelivered") is not True):
-        raise MouseError("switch_unconfirmed")
+    require_delivery(receipt)
+    view.window.clicked = True
     time.sleep(.65)
     if active_focus(view.window.u) != focus:
         raise MouseError("foreground_changed")
@@ -273,10 +301,12 @@ def click_row(view, row, signature):
             or view._rect() != view.rect or foreground != active_focus(u)):
         raise MouseError("input_not_allowed")
     pos = wt.LPARAM(point.x | (point.y << 16))
+    window.click_attempted = True
     if not u.PostMessageW(handle, 0x0201, 1, pos):
         raise MouseError("click_failed")
     if not u.PostMessageW(handle, 0x0202, 0, pos):
         raise MouseError("release_failed")
+    window.clicked = True
     time.sleep(.65)
     if foreground != active_focus(u):
         raise MouseError("foreground_changed")
@@ -293,6 +323,7 @@ def operate(view, target):
     if sum(compact(r["name"]) == compact(target) for r in rows) > 1:
         raise MouseError("ambiguous_title")
     if title_matches(first["title"], target):
+        confirm_target(rows, first["title"], target)
         return dict(title=first["title"], switched=False, verified=True)
     row = select_row(rows, target)
     signature = row_pixels(view, row)
@@ -305,9 +336,11 @@ def operate(view, target):
     after = ChatView(view.window, view.node, view.script)
     if after.rect != view.rect or after.frame().header == view.header:
         raise MouseError("switch_unconfirmed")
-    title = observe(after, "sidebar")["title"]
+    final = observe(after, "sidebar")
+    title = final["title"]
     if not title_matches(title, target):
         raise MouseError("switch_title_mismatch")
+    confirm_target(sidebar_rows(app, final["side"]), title, target)
     return dict(title=title, verified=True, switched=True)
 
 
@@ -322,8 +355,10 @@ def run(app, operation, target=None, restore=False):
         if app == "wechat" and operation not in ("check", "read", "list"):
             raise MouseError("invalid_action")
         window = WeChatWindow(app, include_hidden=True)
-        if operation in ("check", "read", "list"):
-            payload = read_once(window, "sidebar" if operation == "list" else operation, restore)
+        if operation == "list":
+            payload = list_only(window, restore)
+        elif operation in ("check", "read"):
+            payload = read_once(window, operation, restore)
         else:
             with window.opened(restore or permanent, permanent=permanent):
                 view = ChatView(window, None, None)

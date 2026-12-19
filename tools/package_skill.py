@@ -2,6 +2,8 @@
 import argparse
 from hashlib import sha256
 from io import BytesIO
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -13,8 +15,9 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "windows-chat-cli/"
 DEPS = PREFIX + "scripts/uia-deps/"
-SOURCES = ("SKILL.md", "agents/openai.yaml", "install.py") + tuple(
+SOURCES = ("SKILL.md", "agents/openai.yaml", "install.py", "VERSION") + tuple(
     "scripts/" + name for name in (
+        "mcp_server.py", "shared_entry.py", "bridge_contract.py", "qq_session.py", "accessibility.py",
         "chat.py", "qqwin.py", "feishu.py", "feishu_uia.py", "probe.py", "visible.mjs",
         "wechat_restore.py", "wechat_history.py", "wechat_frames.py",
         "agentmouse_client.py", "wechat_actions.py", "corporate.py", "windows_ocr.ps1",
@@ -52,17 +55,20 @@ def skill_files(root, committed=False):
     files = {}
     for source in SOURCES:
         name = PREFIX + source
-        path = root / name
+        source_name = "VERSION" if source == "VERSION" else name
+        path = root / source_name
         if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
             raise ValueError(f"Unexpected source location: {name}")
         data = path.read_bytes()
         if committed:
             # Check the tested files, then use the original bytes regardless of core.autocrlf.
-            original = subprocess.check_output(["git", "cat-file", "blob", "HEAD:" + name], cwd=root)
+            original = subprocess.check_output(["git", "cat-file", "blob", "HEAD:" + source_name], cwd=root)
             if original.replace(b"\r\n", b"\n") != data.replace(b"\r\n", b"\n"):
                 raise ValueError(f"Uncommitted change in {name}")
             data = original
-        files[name] = data
+        if source == "VERSION":
+            version(data.decode("utf-8"))
+        files[name] = data.replace(b"\r\n", b"\n")
     return files
 
 
@@ -97,12 +103,36 @@ def verify(raw, files):
         if any(cmd not in help_text for cmd in (b"wechat search", b"wechat history",
                                                 b"wxwork history", b"dingtalk search")):
             raise ValueError("Missing commands")
+        release = version(files[PREFIX + "VERSION"].decode("utf-8"))
+        for args, code in ((["--version"], 0), (["capabilities"], 0), (["qq", "send"], 2)):
+            result = subprocess.run([*python, entry, *args], cwd=folder, capture_output=True, timeout=15)
+            data = json.loads(result.stdout)
+            if result.returncode != code or data.get("ok") is not (code == 0):
+                raise ValueError("Unexpected portable CLI status")
+            if code == 0 and data.get("version") != release:
+                raise ValueError("Mismatched portable CLI version")
+            if args == ["capabilities"] and set(data["apps"]) != {"qq", "wechat", "feishu", "dingtalk", "wxwork"}:
+                raise ValueError("Missing portable client")
         if sys.platform == "win32":
             subprocess.run([*python, "-c",
                             "import sys;sys.path.insert(0,sys.argv[1]);import comtypes;"
                             "sys.exit(comtypes.__version__!='1.5.0' or "
                             "not comtypes.__file__.startswith(sys.argv[1]))",
                             dest / DEPS], check=True)
+
+
+def replace_file(dest, data):
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        raise ValueError("Unexpected output path")
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        handle.write(data)
+    try:
+        if temp.read_bytes() != data:
+            raise ValueError("Incomplete write")
+        os.replace(temp, dest)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def main():
@@ -126,8 +156,8 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     dest = args.out / "windows-chat-cli.zip"
     checksum = f"{sha256(raw).hexdigest()}  {dest.name}\n"
-    dest.write_bytes(raw)
-    dest.with_suffix(".zip.sha256").write_bytes(checksum.encode("ascii"))
+    replace_file(dest, raw)
+    replace_file(dest.with_suffix(".zip.sha256"), checksum.encode("ascii"))
     print(f"ChatBridge v{release} - {len(files)} files verified\n{checksum}", end="")
 
 

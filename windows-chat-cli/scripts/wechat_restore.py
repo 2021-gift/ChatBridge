@@ -27,6 +27,10 @@ class Placement(ct.Structure):
 
 def supported_size(app, width, height):
     w, h = LAYOUTS[app]
+    # The 150% DingTalk tray layout can lose six pixels at the right edge.
+    # Its rightmost capture ends at x=1815. Keep the left anchors fixed.
+    if app == "dingtalk":
+        return w - 6 <= width < w + 6 and abs(height - h) < 6
     return abs(width - w) < 6 and abs(height - h) < 6
 
 
@@ -122,6 +126,7 @@ class WeChatWindow:
         self.was_hidden = not self.u.IsWindowVisible(self.h)
         self.was_minimized = bool(self.u.IsIconic(self.h))
         self.was_foreground = self.foreground()
+        self.click_attempted = self.clicked = False
         self.temporarily_restored = False
         self.restore_method = None
 
@@ -162,7 +167,9 @@ class WeChatWindow:
 
     def report(self):
         after = self.state()
-        return dict(window_before=self.initial_state, window_after=after,
+        click = (dict(click_attempted=True, clicked=self.clicked)
+                 if getattr(self, "click_attempted", False) else {})
+        return dict(window_before=self.initial_state, window_after=after, **click,
                     temporarily_restored=self.temporarily_restored,
                     restore_method=self.restore_method,
                     minimized_after=bool(self.u.IsIconic(self.h)) if after != "unavailable" else None)
@@ -261,8 +268,12 @@ class WeChatWindow:
         )
         self.ensure_visible()
         data = json.loads(p.stdout)
-        if p.returncode or not data.get("ok") or data.get("app") != self.app:
-            raise ValueError("Check the open chat, DSH and OCR layout")
+        if (p.returncode or not isinstance(data, dict) or data.get("ok") is not True
+                or data.get("app") != self.app):
+            code = data.get("error") if isinstance(data, dict) else None
+            if code in ("window_changed", "layout_unconfirmed", "no_visible_text"):
+                raise ValueError(code)
+            raise ValueError("ocr_failed")
         return data
 
 

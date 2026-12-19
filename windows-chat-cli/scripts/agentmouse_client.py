@@ -1,5 +1,7 @@
 """Small stdio client for the optional, locally installed AgentMouse MCP server."""
 from contextlib import contextmanager
+import ctypes as ct
+from ctypes import wintypes as wt
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,8 @@ import re
 import subprocess
 import threading
 import time
+
+from bridge_contract import VERSION
 
 
 class MouseError(RuntimeError):
@@ -64,9 +68,13 @@ class AgentMouse:
                 if raw is None:
                     raise MouseError("agentmouse_disconnected")
                 reply = json.loads(raw)
-                if reply.get("id") == self.seq:
+                if not isinstance(reply, dict):
+                    raise MouseError("agentmouse_protocol_error")
+                if type(reply.get("id")) is int and reply.get("id") == self.seq:
                     if "error" in reply:
                         raise MouseError("agentmouse_rpc_error")
+                    if not isinstance(reply.get("result"), dict):
+                        raise MouseError("agentmouse_protocol_error")
                     return reply["result"]
         except Empty:
             raise MouseError("agentmouse_timeout") from None
@@ -75,7 +83,7 @@ class AgentMouse:
 
     def initialize(self):
         data = self.request("initialize", dict(protocolVersion="2025-06-18", capabilities={},
-                            clientInfo=dict(name="ChatBridge", version="0.2")))
+                            clientInfo=dict(name="ChatBridge", version=VERSION)))
         if data["serverInfo"]["name"] != "agentmouse":
             raise MouseError("agentmouse_identity")
         self.request("notifications/initialized", notify=True)
@@ -93,8 +101,11 @@ class AgentMouse:
                 code = "agentmouse_" + name + "_failed"
             raise MouseError(code)
         try:
-            return json.loads(body)
-        except ValueError:
+            data = json.loads(body)
+            if not isinstance(data, dict):
+                raise ValueError()
+            return data
+        except (ValueError, TypeError):
             raise MouseError("agentmouse_malformed_result") from None
 
     def close(self):
@@ -112,13 +123,33 @@ class AgentMouse:
 
 
 @contextmanager
-def connected(node):
-    client = AgentMouse(node)
+def reserve_controller():
+    """Only one ChatBridge process may borrow the local mouse controller at a time."""
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.restype = wt.HANDLE
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    ct.set_last_error(0)
+    handle = kernel.CreateMutexW(None, False, r"Local\ChatBridge.AgentMouse")
+    if not handle:
+        raise MouseError("agentmouse_not_ready")
+    busy = ct.get_last_error() == 183
     try:
-        client.info = client.initialize()
-        yield client
+        if busy:
+            raise MouseError("agentmouse_busy")
+        yield
     finally:
-        client.close()
+        kernel.CloseHandle(handle)
+
+
+@contextmanager
+def connected(node):
+    with reserve_controller():
+        client = AgentMouse(node)
+        try:
+            client.info = client.initialize()
+            yield client
+        finally:
+            client.close()
 
 
 def require_idle(client):
@@ -135,10 +166,12 @@ def require_idle(client):
 def controller(client, allow_input=False):
     """Own just this operation. Never interrupt another active controller."""
     require_idle(client)
+    # A rejected open can mean somebody else took ownership after status.
+    # Only pause a controller that acknowledged our own open request.
+    state = client.call("open", allowInput=allow_input)
     try:
-        state = client.call("open", allowInput=allow_input)
         guards = ("windowIdentityGuard", "activationGuard", "postActionFrameGuard")
-        if not all(state.get(k) for k in guards) or state.get("armed") != allow_input:
+        if not all(state.get(k) is True for k in guards) or state.get("armed") is not allow_input:
             raise MouseError("agentmouse_not_ready")
         yield
     finally:

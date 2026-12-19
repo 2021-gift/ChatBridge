@@ -9,11 +9,14 @@ import tempfile
 from package_skill import PREFIX, ROOT, SOURCES, version
 
 REPO = "2021-gift/ChatBridge"
-APPROVED = {PREFIX + f for f in SOURCES} | {
+APPROVED = {PREFIX + f for f in SOURCES if f != "VERSION"} | {
     "README.md", "CHANGELOG.md", "VERSION", "requirements.txt", ".gitignore",
     "tools/package_skill.py", "tools/publish.py", ".github/workflows/release.yml",
     "tests/test_cli.py", "tests/test_wechat_actions.py", "tests/test_wechat_history.py",
     "tests/test_publish.py", "tests/test_corporate.py", "tests/test_tray.py",
+    "tools/desktop_manager.py", "tools/package_windows.py", "tools/test_windows_bundle.py",
+    "tests/test_desktop.py", "tests/test_mcp.py",
+    "tests/test_contract.py", "tests/test_qq_session.py", "tests/test_safety.py",
 }
 PRIVATE = re.compile(
     r"(?i)(?:[a-z]:[\\/]+users[\\/]+(?!public[\\/])|/home/[a-z0-9._-]+/|"
@@ -44,12 +47,15 @@ def notes(current, changelog):
 
 ### 安装
 
-下载下方的 **windows-chat-cli.zip** 并解压，在解压目录打开 PowerShell，运行
+**推荐下载 ChatBridge-windows-x64.zip**，全部解压后双击 `Install.cmd`。安装后刷新 Agent 的技能列表。系统缺少简体中文 OCR 时可运行 `Enable-OCR.cmd` 打开语言设置。使用 `Doctor.cmd` 自检，`Update.cmd` 获取新版，`Uninstall.cmd` 卸载。请保留解压目录供维护使用。
+
+如果已有 Python 环境，也可下载轻量版 **windows-chat-cli.zip**，在解压目录打开 PowerShell 运行
 ```powershell
 python windows-chat-cli/install.py "$HOME/.codex/skills"
 ```
 WorkBuddy 可将目标改为 `$HOME/.workbuddy/skills`。同名目录已存在时会停止，请先备份旧版。
-需要 Windows 和 Python 3.10+。安装包内含 comtypes 及其许可。微信、企业微信和钉钉需要简体中文 OCR。微信常规读取另需 DSH。建议安装 AgentMouse 唤醒托盘中的微信，微信和钉钉切换会话也需要它。
+需要 Windows 和 Python 3.10+。安装包内含 comtypes 及其许可。微信、企业微信和钉钉需要简体中文 OCR。微信可加 `--local-ocr` 直接使用 Windows 识别，默认可见窗口识别使用 DSH。建议安装 AgentMouse 唤醒托盘中的微信，微信和钉钉切换会话也需要它。
+多个宿主可使用 `--shared` 安装。共享版本升级和回退请参阅配置说明。
 [配置与使用说明](https://github.com/REPO_NAME/blob/vTAG_NAME/README.md)
 """.replace("REPO_NAME", REPO).replace("TAG_NAME", current)
 
@@ -93,6 +99,21 @@ def prepare(new, summary):
     return f"## {new}\n\n- {summary.strip()}\n\n{changes}"
 
 
+def prepared(changed):
+    """Review an already assembled local release without bumping the version twice."""
+    if not {"VERSION", "CHANGELOG.md"}.issubset(changed):
+        raise ValueError("A prepared release needs edits to VERSION and CHANGELOG.md")
+    new = version((ROOT / "VERSION").read_text("utf-8"))
+    old = version(git("show", "HEAD:VERSION"))
+    check_version(old, new)
+    changes = (ROOT / "CHANGELOG.md").read_text("utf-8")
+    previous = git("show", "HEAD:CHANGELOG.md").replace("\r\n", "\n").strip()
+    if not changes.strip().endswith("\n" + previous):
+        raise ValueError("Preserve earlier release notes")
+    notes(new, changes)
+    return new, changes
+
+
 def run_checks(wheel=None):
     subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT, check=True)
     subprocess.run(["node", "--check", "windows-chat-cli/scripts/visible.mjs"], cwd=ROOT, check=True)
@@ -108,20 +129,27 @@ def main():
     p.add_argument("new", nargs="?", type=version, help="Next version, such as 0.2.1")
     p.add_argument("summary", nargs="?", help="One-line public release notes")
     p.add_argument("--check", action="store_true", help="Test and preview without committing or pushing")
+    p.add_argument("--prepared", action="store_true", help="Use the local VERSION and changelog edits")
     p.add_argument("--release-notes", action="store_true", help="Print the current release notes for CI")
     p.add_argument("--wheel", type=Path, help="Verified local comtypes wheel, optional")
     args = p.parse_args()
     if args.release_notes:
         print(notes(version((ROOT / "VERSION").read_text("utf-8")), (ROOT / "CHANGELOG.md").read_text("utf-8")))
         return
-    if not args.check and (not args.new or not args.summary):
+    if args.prepared and (args.new or args.summary):
+        p.error("Use --prepared alone or give a new version and summary")
+    if not args.prepared and not args.check and (not args.new or not args.summary):
         p.error('Use --check or specify a new version and a public summary')
     if bool(args.new) != bool(args.summary):
         p.error("Provide both the version and summary")
     check_target()
     changed = changed_files()
     audit(changed)
-    if args.new:
+    if args.prepared:
+        args.new, log = prepared(changed)
+        args.summary = "ChatBridge"
+        print(notes(args.new, log))
+    elif args.new:
         if not args.check and changed & {"VERSION", "CHANGELOG.md"}:
             raise ValueError("VERSION and CHANGELOG.md already have edits. Review them first")
         log = prepare(args.new, args.summary)
@@ -142,8 +170,9 @@ def main():
     if changed_files() != changed or any((ROOT / f).read_bytes() != b for f, b in snapshot.items()):
         raise ValueError("Files changed during the checks, please review them")
     check_target()
-    (ROOT / "VERSION").write_text(args.new + "\n", "utf-8", newline="\n")
-    (ROOT / "CHANGELOG.md").write_text(log, "utf-8", newline="\n")
+    if not args.prepared:
+        (ROOT / "VERSION").write_text(args.new + "\n", "utf-8", newline="\n")
+        (ROOT / "CHANGELOG.md").write_text(log, "utf-8", newline="\n")
     paths = sorted(changed | {"VERSION", "CHANGELOG.md"})
     audit(paths)
     git("add", "--", *paths)

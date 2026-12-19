@@ -5,6 +5,7 @@ import subprocess
 import time
 
 from wechat_restore import class_name, reserve_window
+from qq_session import merge_older, Refused
 
 
 class FeishuError(Exception):
@@ -56,9 +57,89 @@ def unique(items, name):
 
 
 def prepend(older, known):
-    overlap = next((n for n in range(min(len(older), len(known)), 1, -1)
-                    if older[-n:] == known[:n]), 0)
-    return older[:-overlap] if overlap else []
+    try:
+        return merge_older(older, known)[0]
+    except Refused:
+        return []
+
+
+def confirm_render(view, nodes, previous):
+    """Reject controls reused across chats, including a partial old conversation."""
+    current = tuple(view.control_ids(nodes))
+    if (not current or len(current) != len(nodes) or any(not item for item in current)
+            or len(set(current)) != len(current) or previous.intersection(current)):
+        raise FeishuError("content_unconfirmed")
+    return current
+
+
+def read_view(view, args):
+    """Common postconditions for UIA and older MSAA clients."""
+    if args.command == "status":
+        return dict(header_detected=bool(view.title()), requires_restore=False)
+    if args.command == "list":
+        current = view.title()
+        return dict(current=current if list(view.items.values()).count(current) == 1 else None,
+                    items=view.items)
+    expected = getattr(args, "expect", None)
+    if expected and args.name:
+        raise FeishuError("invalid_target")
+    switched = bool(args.name and view.open_target(args.name))
+    title = view.title()
+    if not title:
+        raise FeishuError("title_unavailable")
+    if (expected or args.name) and title != (expected or args.name):
+        raise FeishuError("title_mismatch")
+    unique(view.items, title)
+    previous = view.previous_controls if switched else frozenset()
+    view.captures = 1
+    nodes, rows = view.page(title)
+    unique(view.items, title)
+    # A user or a different agent can switch just before this request.
+    # Require two stable observations even if we didn't initiate the switch.
+    controls = confirm_render(view, nodes, previous)
+    time.sleep(.65)
+    view.refresh()
+    unique(view.items, title)
+    view.captures += 1
+    nodes, check = view.page(title)
+    if rows != check or controls != confirm_render(view, nodes, previous):
+        raise FeishuError("pane_changed")
+    unique(view.items, title)
+    if args.command == "switch":
+        return dict(title=title, switched=switched, verified=True)
+    if args.command == "check":
+        return dict(count=len(view.items), parts=len(rows), minimized=view.before == "minimized")
+    result = dict(title=title, parts=rows, added=[])
+    if args.command not in ("history", "latest"):
+        return result
+    latest = args.command == "latest"
+    result.update(initial_count=len(rows), stop="page_limit", pages_read=1, position_restored=None)
+    for _ in range(1 if latest else args.pages):
+        view.guard()
+        if view.title() != title:
+            raise FeishuError("chat_changed")
+        unique(view.items, title)
+        view.scroll(nodes[-1 if latest else 0], latest)
+        view.refresh()
+        view.captures += 1
+        nodes, new = view.page(title)
+        confirm_render(view, nodes, previous)
+        unique(view.items, title)
+        if latest:
+            # ScrollIntoView only certifies a request on the last loaded item.
+            return dict(title=title, parts=new, added=[], bottom_verified=False, scrolls=1)
+        try:
+            more, reason = merge_older(new, result["parts"])
+        except Refused as exc:
+            raise FeishuError(str(exc)) from None
+        result["pages_read"] += 1
+        result["added"].append(len(more))
+        if reason:
+            result["stop"] = reason
+            break
+        result["parts"] = more + result["parts"]
+    result["scrolls"] = len(result["added"])
+    return result
 
 
 class Feed:
@@ -81,6 +162,8 @@ class Feed:
 
     def children(self, root, condition):
         result = root.FindAllBuildCache(4, condition, self.cache)
+        if not 0 <= result.Length <= 12000:
+            raise FeishuError("tree_limit")
         for i in range(result.Length):
             item = result.GetElement(i)
             if item.CachedProcessId == self.pid:
@@ -116,33 +199,65 @@ class Feed:
                 return names[0].CachedName
         return None
 
+    @staticmethod
+    def control_ids(nodes):
+        return tuple(tuple(n.GetRuntimeId()) for n in nodes)
+
+    def prior_controls(self):
+        if len(self.panes) > 1:
+            raise FeishuError("pane_unconfirmed")
+        if not self.panes:
+            return frozenset()
+        # FindAll without the name cache. Never retrieve previous chat text.
+        elements = self.panes[0].FindAll(4, self.texts)
+        if not 0 <= elements.Length <= 12000:
+            raise FeishuError("tree_limit")
+        ids = self.control_ids(elements.GetElement(i) for i in range(elements.Length))
+        if not all(ids) or len(set(ids)) != len(ids):
+            raise FeishuError("pane_unconfirmed")
+        return frozenset(ids)
+
     def open_target(self, name):
         index = unique(self.items, name)
-        if self.title() == name:
-            return
+        old = self.title()
+        if old == name:
+            return False
         # Feishu can foreground itself when a hidden card is invoked.
         if self.before in ("hidden", "minimized"):
             raise FeishuError("open_target_in_feishu_first")
         original = tuple(self.cards[index].GetRuntimeId())
+        previous = tuple(self.panes[0].GetRuntimeId()) if len(self.panes) == 1 else None
+        self.previous_controls = self.prior_controls()
         self.refresh()
         node = self.cards[unique(self.items, name)]
-        if tuple(node.GetRuntimeId()) != original or not node.CurrentIsEnabled:
+        if (not original or tuple(node.GetRuntimeId()) != original or not node.CurrentIsEnabled
+                or self.title() != old or len(self.panes) > 1
+                or (tuple(self.panes[0].GetRuntimeId()) if self.panes else None) != previous):
             raise FeishuError("sidebar_moved")
         self.guard()
         action = node.GetCurrentPattern(10000)
         if not action:
             raise FeishuError("invoke_unavailable")
-        action.QueryInterface(self.module.IUIAutomationInvokePattern).Invoke()
+        invoke = action.QueryInterface(self.module.IUIAutomationInvokePattern)
+        self.guard()
+        self.click_attempted = True
+        invoke.Invoke()
+        self.clicked = True
         time.sleep(1.5)
         self.refresh()
         if self.title() != name:
             raise FeishuError("switch_title_mismatch")
+        if len(self.panes) != 1 or tuple(self.panes[0].GetRuntimeId()) == previous:
+            raise FeishuError("switch_unconfirmed")
+        return True
 
     def page(self, title):
         if not title or title != self.title() or len(self.panes) != 1:
             raise FeishuError("chat_unconfirmed")
         pane = self.panes[0]
         anchor = tuple(pane.GetRuntimeId())
+        if not anchor:
+            raise FeishuError("pane_unconfirmed")
         nodes = self.text_nodes(pane)
         if not nodes:
             raise FeishuError("no_visible_text")
@@ -152,36 +267,16 @@ class Feed:
             raise FeishuError("chat_changed")
         return nodes, [n.CachedName for n in nodes]
 
+    def scroll(self, node, latest):
+        pattern = node.GetCurrentPattern(10017)
+        if not pattern:
+            raise FeishuError("scroll_unavailable")
+        self.guard()
+        pattern.QueryInterface(self.module.IUIAutomationScrollItemPattern).ScrollIntoView()
+        time.sleep(1)
+
     def read(self, args):
-        if args.command == "list":
-            return dict(current=self.title(), items=self.items)
-        if args.name:
-            self.open_target(args.name)
-        title = self.title()
-        nodes, rows = self.page(title)
-        if args.command == "check":
-            return dict(count=len(self.items), parts=len(rows), minimized=self.before == "minimized")
-        added = []
-        if args.command in ("history", "latest"):
-            latest = args.command == "latest"
-            for _ in range(args.pages):
-                self.guard()
-                pattern = nodes[-1 if latest else 0].GetCurrentPattern(10017)
-                if not pattern:
-                    raise FeishuError("scroll_unavailable")
-                pattern.QueryInterface(self.module.IUIAutomationScrollItemPattern).ScrollIntoView()
-                time.sleep(1)
-                self.refresh()
-                nodes, new = self.page(title)
-                if latest:
-                    rows = new
-                    break
-                more = prepend(new, rows)
-                if not more:
-                    break
-                rows = more + rows
-                added.append(len(more))
-        return dict(title=title, parts=rows, added=added)
+        return read_view(self, args)
 
 
 def run(api, module, u, args):
@@ -195,14 +290,31 @@ def run(api, module, u, args):
         return None  # an older visible build may expose only the MSAA layout
     if len(matches) != 1:
         raise FeishuError("multiple_feishu_windows")
-    view = matches[0]
+    return transaction(matches[0], args, u, "feishu_uia")
+
+
+def transaction(view, args, u, source):
+    """Report a possibly delivered action even when the subsequent UIA call fails."""
     with reserve_window(view.hwnd):
-        view.refresh()
-        if not view.items:
-            raise FeishuError("sidebar_unavailable")
-        result = view.read(args)
-        after = state(u, view.hwnd, view.pid)
+        view.click_attempted = view.clicked = False
+        view.captures = 0
+        after = "unavailable"
+        try:
+            view.refresh()
+            if not view.items:
+                raise FeishuError("sidebar_unavailable")
+            result = read_view(view, args)
+        except FeishuError as exc:
+            result = dict(ok=False, error=str(exc))
+        except Exception:
+            result = dict(ok=False, error="click_unconfirmed" if view.click_attempted
+                          else "accessibility_unavailable")
+        try:
+            after = state(u, view.hwnd, view.pid)
+        except Exception:
+            pass
         if after != view.before:
-            raise FeishuError("window_state_changed")
-        return dict(source="feishu_uia", window_before=view.before,
-                    window_after=after, temporarily_restored=False, **result)
+            result = dict(ok=False, error="window_state_changed")
+        return dict(source=source, window_before=view.before, window_after=after,
+                    temporarily_restored=False, click_attempted=view.click_attempted,
+                    clicked=view.clicked, captures=view.captures, **result)

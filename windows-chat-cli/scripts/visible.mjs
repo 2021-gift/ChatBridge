@@ -7,11 +7,15 @@ const PROTOCOL_VERSION = '2025-03-26';
 
 function parseFrame(buffer) {
   const boundary = buffer.indexOf('\r\n\r\n');
-  if (boundary < 0) return null;
+  if (boundary < 0) {
+    if (buffer.length > 8192) throw new Error('Invalid header');
+    return null;
+  }
   const header = buffer.subarray(0, boundary).toString('ascii');
   const match = /^Content-Length:\s*(\d+)\s*$/im.exec(header);
   if (!match) throw new Error('DSH returned an invalid MCP frame');
   const length = Number(match[1]);
+  if (!Number.isSafeInteger(length) || length > 16 * 1024 * 1024) throw new Error('Invalid frame size');
   const start = boundary + 4;
   if (buffer.length < start + length) return null;
   return { message: JSON.parse(buffer.subarray(start, start + length).toString('utf8')), rest: buffer.subarray(start + length) };
@@ -23,7 +27,6 @@ class McpClient {
     this.buffer = Buffer.alloc(0);
     this.nextId = 1;
     this.pending = new Map();
-    this.stderr = '';
     this.child.stdout.on('data', chunk => {
       this.buffer = Buffer.concat([this.buffer, chunk]);
       try {
@@ -43,10 +46,10 @@ class McpClient {
         this.failAll(error);
       }
     });
-    this.child.stderr.on('data', chunk => { this.stderr += chunk.toString('utf8'); });
+    this.child.stderr.resume();
     this.child.on('error', error => this.failAll(error));
     this.child.on('exit', code => {
-      if (this.pending.size) this.failAll(new Error(`DSH server exited (${code}). ${this.stderr.trim()}`));
+      if (this.pending.size) this.failAll(new Error(`DSH server exited (${code})`));
     });
   }
 
@@ -119,7 +122,7 @@ try{
  const [exe,width,height,left,top,right,bottom,hx,hy]=profiles[app];
  const frame=app==='wechat'&&verb==='history-frame'&&process.env.CHATBRIDGE_EXPECT_HWND&&process.env.CHATBRIDGE_EXPECT_PID;
  if(!frame&&!['check','read'].includes(verb))throw Error('Use check or read');
- const ids=frame?[Number(process.env.CHATBRIDGE_EXPECT_PID)]:execFileSync('powershell.exe',['-NoProfile','-Command','Get-Process '+exe+' -ErrorAction SilentlyContinue | ForEach-Object {$_.Id};exit 0'],{encoding:'utf8',windowsHide:true}).trim().split(/\s+/).map(Number);
+ const ids=frame?[Number(process.env.CHATBRIDGE_EXPECT_PID)]:execFileSync('powershell.exe',['-NoProfile','-Command','Get-Process '+exe+' -ErrorAction SilentlyContinue | ForEach-Object {$_.Id};exit 0'],{encoding:'utf8',windowsHide:true,timeout:8000}).trim().split(/\s+/).map(Number);
  await client.start();
  const ws=(await client.call('windows_computer_use_list_windows')).windows;
  const matches=ws.filter(w=>ids.includes(w.processId)&&!w.minimized&&Math.abs(w.boundingBox.width-width)<6&&Math.abs(w.boundingBox.height-height)<6);
@@ -129,12 +132,18 @@ try{
  const o=await client.call('windows_computer_use_ocr',{nativeWindowHandle:w.nativeWindowHandle,language:'zh-Hans',includeScreenshot:false});
  if(!o.ok)throw Error('OCR failed');
  const all=o.lines.map(({text,boundingBox:r})=>({text,x:r.x-b.x,y:r.y-b.y,width:r.width,height:r.height}));
- const header=all.find(l=>Math.abs(l.x-hx)<22&&Math.abs(l.y-hy)<16);
- if(!header||!all.some(l=>l.x>110&&l.x<left&&l.y>110))throw Error('Layout unconfirmed');
+ const headers=all.filter(l=>Math.abs(l.x-hx)<22&&Math.abs(l.y-hy)<16&&l.height>=17&&l.text.trim());
+ if(headers.length!==1||!all.some(l=>l.x>110&&l.x<left&&l.y>110))throw Error('Layout unconfirmed');
+ const [header]=headers;
  const lines=all.filter(l=>l.x>=left&&l.x+l.width<=right&&l.y>=top&&l.y+l.height<=bottom&&/[\p{L}\d]/u.test(l.text)).sort((a,b)=>a.y-b.y||a.x-b.x);
  if(!frame&&!lines.length)throw Error('No visible text');
  const result={ok:true,app,source:'visible_ocr',count:lines.length};
  if(frame)result.viewport_top=top;
  if(verb!=='check')Object.assign(result,{title:header.text,lines:frame?lines:lines.map(l=>l.text)});
  console.log(JSON.stringify(result));
-}catch(e){console.log(JSON.stringify({ok:false,error:e.message}));process.exitCode=4}finally{client.close()}
+ }catch(e){
+ const reason={'Window changed':'window_changed','Layout unconfirmed':'layout_unconfirmed',
+   'No visible text':'no_visible_text'}[e.message];
+ console.log(JSON.stringify({ok:false,error:typeof reason==='string'?reason:'ocr_failed'}));
+ process.exitCode=4;
+}finally{client.close()}

@@ -184,8 +184,11 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(restore.select_main("wechat", [helper, valid], True), (77, 99))
 
     def test_local_wechat_cli_dispatch(self):
-        with patch("builtins.print"), patch.object(corporate, "run", return_value={"ok": True}) as backend:
+        with patch("builtins.print"), patch.object(corporate, "run") as backend:
             for op in ("check", "read", "list"):
+                backend.return_value = {"ok": True, "count": 1, **{
+                    "check": {}, "list": {"items": ["示例群"], "current": "示例群"},
+                    "read": {"title": "示例群", "lines": ["示例"]}}[op]}
                 self.assertEqual(chat.main(["wechat", op, "--restore"]), 0)
                 backend.assert_called_with("wechat", op, None, True)
 
@@ -199,7 +202,7 @@ def feed():
     v.panes = [Mock()]
     v.panes[0].GetRuntimeId.return_value = (1, 2)
     v.title = Mock(return_value="示例群")
-    v.text_nodes = Mock(return_value=[SimpleNamespace(CachedName="示例")])
+    v.text_nodes = Mock(return_value=[SimpleNamespace(CachedName="示例", GetRuntimeId=lambda: (4, 8))])
     v.cards = {1: Mock(), 2: Mock()}
     return v
 
@@ -208,6 +211,7 @@ def args(command, name=None):
     return SimpleNamespace(command=command, name=name, pages=1)
 
 
+@patch.object(fs.time, "sleep", new=lambda _: None)
 class FeishuTests(unittest.TestCase):
     def test_same_chat_never_invokes_a_card(self):
         v = feed()

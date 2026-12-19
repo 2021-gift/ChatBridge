@@ -1,88 +1,138 @@
-from probe import *
-import argparse
-import feishu_uia
-def at(n,path):
- for i in path:n=n.accChild(i).QueryInterface(acc.IAccessible)
- return n
-side=(1,)*9+(2,2,1,2)
-body=(1,)*6+(2,)+(1,)*10
+"""Feishu via UI Automation, with a guarded MSAA fallback for older layouts."""
+import sys
+import time
+
+from accessibility import at, cc, identity, obj, scroll, text_elements, text_nodes, u
+import feishu_uia as fs
+from bridge_contract import desktop_main
+
+SIDE = (1,) * 9 + (2, 2, 1, 2)
+BODY = (1,) * 6 + (2,) + (1,) * 10
+HEADER = BODY + (1, 1, 2, 1, 1)
+CHAT = BODY + (2, 1, 1, 1, 1, 1, 1)
+
+
 def entries(root):
- v=at(root,side)
- out={}
- for i in range(1,v.accChildCount+1):
-  try:
-   t=at(v,(i,1,1,1,1,2,1,1))
-   if t.accRole(0)==41 and t.accName(0):out[i]=t.accName(0)
-  except Exception:pass
- return out
-from comtypes import GUID
-def scroll(n,bottom=False):
- from comtypes import IUnknown,COMMETHOD,HRESULT
- class Service(IUnknown):
-  _iid_=GUID('{6D5140C1-7436-11CE-8034-00AA006009FA}')
-  _methods_=[COMMETHOD([],HRESULT,'QueryService',(['in'],c.POINTER(GUID),'sid'),(['in'],c.POINTER(GUID),'iid'),(['out'],c.POINTER(c.c_void_p),'res'))]
- class IA2(acc.IAccessible):
-  _iid_=GUID('{E89F726E-C4F4-4C19-BB19-B647D7FA8478}')
-  _methods_=[COMMETHOD([],HRESULT,'slot'+str(i)) for i in range(4)]+[COMMETHOD([],HRESULT,'scrollTo',(['in'],c.c_int,'edge'))]
- ptr=n.QueryInterface(Service).QueryService(c.byref(acc.IAccessible._iid_),c.byref(IA2._iid_))
- c.cast(ptr,c.POINTER(IA2)).scrollTo(3 if bottom else 2)
- time.sleep(1)
+    sidebar = at(root, SIDE)
+    count = sidebar.accChildCount
+    if not 0 <= count <= 500:
+        raise fs.FeishuError("tree_limit")
+    out = {}
+    for i in range(1, count + 1):
+        try:
+            node = at(sidebar, (i, 1, 1, 1, 1, 2, 1, 1))
+            if node.accRole(0) == 41 and (node.accName(0) or "").strip():
+                out[i] = node.accName(0)
+        except Exception:
+            continue
+    return out
 
-def legacy(h):
- root=obj(h)
- items=entries(root)
- if not items:raise ValueError()
- if args.command=='list':return dict(items=items)
- if args.name:
-  hits=[i for i,t in items.items() if t==args.name]
-  if len(hits)!=1:raise ValueError()
-  at(root,side+(hits[0],1,1,1,1)).accDoDefaultAction(0)
-  time.sleep(2)
- root=obj(h)
- title=at(root,body+(1,1,2,1,1)).accName(0)
- if title not in items.values() or (args.name and args.name!=title):raise ValueError()
- pane=at(root,body+(2,1,1,1,1,1,1))
- rows=[n.accName(0) for p,n in tree(pane) if n.accRole(0)==41 and n.accName(0)]
- if not rows:raise ValueError()
- added=[]
- if args.command in ('history','latest'):
-  for _ in range(args.pages):
-   edge=[n for p,n in tree(pane) if n.accRole(0)==41 and n.accName(0)]
-   if not edge:raise ValueError()
-   scroll(edge[0 if args.command=='history' else -1],args.command=='latest')
-   root=obj(h)
-   if at(root,body+(1,1,2,1,1)).accName(0)!=title:raise ValueError()
-   pane=at(root,body+(2,1,1,1,1,1,1))
-   new=[n.accName(0) for p,n in tree(pane) if n.accRole(0)==41 and n.accName(0)]
-   if args.command=='latest':rows=new;break
-   overlap=[k for k in range(2,min(len(rows),len(new))+1) if new[-k:]==rows[:k]]
-   if not overlap or max(overlap)==len(new):break
-   extra=new[:-max(overlap)]
-   rows=extra+rows
-   added.append(len(extra))
- if at(obj(h),body+(1,1,2,1,1)).accName(0)!=title:raise ValueError()
- if args.command=='check':return dict(count=len(items),parts=len(rows),minimized=bool(u.IsIconic(h)))
- return dict(title=title,parts=rows,added=added)
 
-def run():
- result=feishu_uia.run(a,m,u,args)
- if result is not None:return result
- h=windows()['Feishu']
- pid=c.c_ulong()
- u.GetWindowThreadProcessId(h,c.byref(pid))
- before=feishu_uia.state(u,h,pid.value)
- if before=='hidden':raise feishu_uia.FeishuError('sidebar_unavailable')
- result=legacy(h)
- after=feishu_uia.state(u,h,pid.value)
- if after!=before:raise feishu_uia.FeishuError('window_state_changed')
- return dict(source='feishu_msaa',window_before=before,window_after=after,temporarily_restored=False,**result)
-if __name__=='__main__':
- p=argparse.ArgumentParser()
- p.add_argument('command',choices=['list','check','read','history','latest'])
- p.add_argument('name',nargs='?')
- p.add_argument('--pages',type=int,choices=range(1,11),default=1)
- args=p.parse_args()
- try:print(json.dumps(dict(ok=True,**run())))
- except feishu_uia.FeishuError as e:print(json.dumps(dict(ok=False,error=str(e))));sys.exit(4)
- except Exception as e:print(json.dumps(dict(ok=False,error=type(e).__name__+' - cannot verify active Feishu chat')));sys.exit(4)
+class Legacy:
+    def __init__(self, hwnd, pid):
+        self.hwnd, self.pid = hwnd, pid
+        self.before = fs.state(u, hwnd, pid)
+        if self.before == "hidden":
+            raise fs.FeishuError("sidebar_unavailable")
+        self.refresh()
 
+    def guard(self):
+        if fs.state(u, self.hwnd, self.pid) != self.before:
+            raise fs.FeishuError("window_state_changed")
+
+    def refresh(self):
+        self.guard()
+        self.root = obj(self.hwnd)
+        self.items = entries(self.root)
+        self.guard()
+
+    def title(self):
+        try:
+            name = at(self.root, HEADER).accName(0)
+            return name if name in self.items.values() else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def control_ids(nodes):
+        return tuple(identity(node) for node in nodes)
+
+    def open_target(self, name):
+        idx = fs.unique(self.items, name)
+        old = self.title()
+        if old == name:
+            return False
+        if self.before != "background" and self.before != "foreground":
+            raise fs.FeishuError("open_target_in_feishu_first")
+        path = SIDE + (idx, 1, 1, 1, 1)
+        row_id = identity(at(self.root, path))
+        old_pane = at(self.root, CHAT)
+        pane = identity(old_pane)
+        self.previous_controls = frozenset(self.control_ids(text_elements(old_pane, [12000])))
+        self.refresh()
+        row = at(self.root, path)
+        if (self.title() != old or identity(at(self.root, CHAT)) != pane
+                or fs.unique(self.items, name) != idx or identity(row) != row_id
+                or row.accDefaultAction(0) not in ("点击", "单击", "click", "Click")):
+            raise fs.FeishuError("sidebar_moved")
+        self.guard()
+        self.click_attempted = True
+        row.accDoDefaultAction(0)
+        self.clicked = True
+        time.sleep(2)
+        self.refresh()
+        if self.title() != name or identity(at(self.root, CHAT)) == pane:
+            raise fs.FeishuError("switch_unconfirmed")
+        return True
+
+    def page(self, title):
+        if self.title() != title:
+            raise fs.FeishuError("chat_changed")
+        pane = at(self.root, CHAT)
+        anchor = identity(pane)
+        rows = list(text_nodes(pane, [12000]))
+        if not rows:
+            raise fs.FeishuError("no_visible_text")
+        self.refresh()
+        if self.title() != title or identity(at(self.root, CHAT)) != anchor:
+            raise fs.FeishuError("chat_changed")
+        return [r[0] for r in rows], [r[1] for r in rows]
+
+    def scroll(self, node, latest):
+        self.guard()
+        scroll(node, latest)
+
+
+def legacy(args):
+    candidates = []
+    for hwnd, pid in fs.windows(u):
+        try:
+            view = Legacy(hwnd, pid)
+        except Exception:
+            continue
+        if view.items:
+            candidates.append(view)
+    if len(candidates) != 1:
+        raise fs.FeishuError("multiple_feishu_windows" if candidates else "sidebar_unavailable")
+    return fs.transaction(candidates[0], args, u, "feishu_msaa")
+
+
+def run(args):
+    try:
+        module = cc.GetModule("UIAutomationCore.dll")
+        api = cc.CreateObject(module.CUIAutomation8, interface=module.IUIAutomation)
+        result = fs.run(api, module, u, args)
+        if result is None:
+            result = legacy(args)
+        return {"ok": True, **result}
+    except fs.FeishuError as exc:
+        return dict(ok=False, error=str(exc))
+    except ValueError as exc:
+        return dict(ok=False, error="window_busy" if "Another ChatBridge" in str(exc)
+                    else "accessibility_unavailable")
+    except Exception:
+        return dict(ok=False, error="accessibility_unavailable")
+
+
+if __name__ == "__main__":
+    sys.exit(desktop_main("feishu", run))

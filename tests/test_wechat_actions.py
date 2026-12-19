@@ -27,7 +27,7 @@ def inventory(*items):
 
 
 def fake_view(header):
-    view = SimpleNamespace(rect=(1200, 50, 1342, 971), header=header, window=SimpleNamespace(hwnd=42),
+    view = SimpleNamespace(rect=(1200, 50, 1342, 971), header=header, window=SimpleNamespace(hwnd=42, u=Mock()),
                            node="node", script="visible.mjs")
     view.frame = lambda: SimpleNamespace(header=header)
     return view
@@ -59,9 +59,10 @@ class SidebarTests(unittest.TestCase):
     def op(self, client, movement=0, allowed=True, after="示例群（33）"):
         first = dict(name="示例群", x=220, y=153)
         data = dict(observationId="fresh", inputAllowed=allowed)
-        with patch.object(actions, "header_title", side_effect=["原会话", after]), \
+        with patch("corporate.active_focus", return_value=(1, 2)), \
+             patch.object(actions, "header_title", side_effect=["原会话", after]), \
              patch.object(actions, "sidebar", side_effect=[([first], {}),
-                          ([dict(first, y=153 + movement)], data)]), \
+                          ([dict(first, y=153 + movement)], data), ([first], {})]), \
              patch.object(actions, "ChatView", return_value=fake_view("B")), \
              patch.object(actions.time, "sleep"):
             return actions.operate(client, fake_view("A"), "示例群")
@@ -72,6 +73,18 @@ class SidebarTests(unittest.TestCase):
         self.assertTrue(self.op(client)["verified"])
         client.call.assert_called_once_with("click", windowId="42", observationId="fresh",
                                              x=1420, y=203, verify=True, keepObservation=False)
+
+    def test_member_count_suffix_cannot_disambiguate_collision(self):
+        for rows, reason in ((["课程群", "课程群（10）"], "ambiguous_title"),
+                             (["其他群"], "title_not_visible")):
+            with self.assertRaisesRegex(MouseError, reason):
+                actions.confirm_target([dict(name=n) for n in rows], "课程群（10）", "课程群")
+
+    def test_malformed_focus_flags_never_certify_delivery(self):
+        for extra in (dict(foregroundUnchanged=0), dict(keyboardFocusUnchanged=None),
+                      dict(keyboardFocusChanged=True), dict(keyboardFocusChanged="false")):
+            with self.assertRaisesRegex(MouseError, "switch_unconfirmed"):
+                actions.require_delivery(dict(inputDelivered=True, buttonReleased=True, **extra))
 
     def test_moved_or_disallowed_row_aborts(self):
         for kw in ({"movement": 97}, {"allowed": False}):
@@ -144,6 +157,20 @@ class WindowTests(unittest.TestCase):
             with self.assertRaisesRegex(MouseError, "busy"):
                 actions.restore_existing(client)
             client.call.assert_called_once_with("status")
+
+    def test_failed_open_does_not_pause_another_controller(self):
+        client = Mock()
+        client.call.side_effect = [dict(armed=False), MouseError("agentmouse_busy")]
+        with self.assertRaisesRegex(MouseError, "agentmouse_busy"), mouse.controller(client, True):
+            self.fail("unavailable")
+        self.assertEqual([e.args[0] for e in client.call.call_args_list], ["status", "open"])
+
+    def test_owned_but_unguarded_controller_is_paused(self):
+        client = Mock()
+        client.call.side_effect = [dict(armed=False), dict(armed=True), dict(armed=False)]
+        with self.assertRaisesRegex(MouseError, "agentmouse_not_ready"), mouse.controller(client, True):
+            self.fail("invalid guards")
+        client.call.assert_called_with("pause")
 
     def test_pause_after_failure(self):
         client = Mock()

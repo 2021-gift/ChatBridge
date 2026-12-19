@@ -60,7 +60,28 @@ class PublishTests(unittest.TestCase):
         with ZipFile(BytesIO(raw)) as bundle:
             self.assertEqual(set(bundle.namelist()), {package.PREFIX + f for f in package.SOURCES})
             self.assertTrue(all(not p.endswith((".zip", ".exe", ".log", ".png")) for p in bundle.namelist()))
-            self.assertTrue(set(bundle.namelist()) <= publish.APPROVED)
+            self.assertTrue(set(bundle.namelist()) <= publish.APPROVED | {package.PREFIX + "VERSION"})
+            self.assertEqual(bundle.read(package.PREFIX + "VERSION").decode("utf8").strip(),
+                             (package.ROOT / "VERSION").read_text("utf8").strip())
+
+    def test_documented_cli_examples_still_parse(self):
+        import json
+        import re
+        import shlex
+        sys.path.insert(0, str(package.ROOT / package.PREFIX / "scripts"))
+        import chat
+        for path in ("README.md", package.PREFIX + "SKILL.md"):
+            doc = (package.ROOT / path).read_text("utf8")
+            examples = re.findall(r"^python (?:\$cli|scripts/chat\.py) (.+)$", doc, re.M)
+            self.assertGreater(len(examples), 6)
+            for example in examples:
+                args = shlex.split(example)
+                if args[0] in ("--version", "doctor", "capabilities"):
+                    continue
+                req = chat.parse(args)
+                self.assertIn(req.command, chat.COMMANDS[req.app])
+            for block in re.findall(r"~~~json\n(.*?)\n~~~", doc, re.S):
+                self.assertIsInstance(json.loads(block), dict)
 
     def test_failed_preflight_never_commits(self):
         with patch.object(sys, "argv", ["publish.py", "99999.0.1", "Demo"]), \
@@ -71,3 +92,18 @@ class PublishTests(unittest.TestCase):
                 publish.main()
             tests.assert_not_called()
             self.assertFalse(any(c.args[0] in {"add", "push", "commit"} for c in git.call_args_list))
+
+    def test_prepared_release_requires_both_files_and_prior_history(self):
+        changed = {"VERSION", "CHANGELOG.md"}
+        with tempfile.TemporaryDirectory() as folder, patch.object(publish, "ROOT", Path(folder)):
+            (Path(folder) / "VERSION").write_text("1.2.3\n", "utf8")
+            notes = Path(folder) / "CHANGELOG.md"
+            notes.write_text("## 1.2.3\n\n- Update\n", "utf8")
+            with self.assertRaisesRegex(ValueError, "prepared release"):
+                publish.prepared({"VERSION"})
+            with patch.object(publish, "git", side_effect=["1.2.2", "## 1.2.2\n- Original"]):
+                with self.assertRaisesRegex(ValueError, "Preserve"):
+                    publish.prepared(changed)
+            notes.write_text("## 1.2.3\n- New\n\n## 1.2.2\n- Original\n", "utf8")
+            with patch.object(publish, "git", side_effect=["1.2.2", "## 1.2.2\n- Original"]):
+                self.assertEqual(publish.prepared(changed)[0], "1.2.3")

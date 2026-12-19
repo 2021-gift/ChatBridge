@@ -1,5 +1,5 @@
 """Read or search overlapping views of the current OCR chat."""
-import unicodedata
+from bridge_contract import normalize as search_key
 from agentmouse_client import MouseError
 from wechat_frames import ChatView, HistoryError, displacement
 from wechat_restore import WeChatWindow
@@ -83,12 +83,7 @@ def restore_position(view, frames, shifts):
     raise HistoryError("restore_limit")
 
 
-def search_key(text):
-    # Windows OCR can add spaces between Chinese characters.
-    return "".join(unicodedata.normalize("NFKC", text).casefold().split())
-
-
-def collect(view, pages, result, keyword=None, scan_all=False):
+def collect(view, pages, result, keyword=None, scan_all=False, expected=None):
     frames, lines = [], []
     distance = 0
     title = None
@@ -117,6 +112,8 @@ def collect(view, pages, result, keyword=None, scan_all=False):
             page = view.read()
             # Header pixels, not unstable OCR spelling, identify the open chat.
             require_still(frames[-1], view.frame())
+            if expected is not None and page.get("title") != expected:
+                raise HistoryError("title_mismatch")
             if index == 0:
                 title = page["title"]
                 if not title or not page["lines"]:
@@ -146,7 +143,11 @@ def collect(view, pages, result, keyword=None, scan_all=False):
         result["stop"] = str(exc)
         # Withhold partial content on failure. A failed OCR can still be undone
         # when the last frame is unchanged. Never pursue a user's new chat.
-        safe_to_return = safe_to_return and str(exc) in ("ocr_failed", "no_visible_text")
+        safe_to_return = safe_to_return and (str(exc) in ("ocr_failed", "no_visible_text")
+                                             or (str(exc) == "title_mismatch" and len(frames) == 1))
+    except Exception:
+        result["stop"] = "backend_error"
+        safe_to_return = False
     finally:
         if frames and safe_to_return:
             try:
@@ -159,7 +160,7 @@ def collect(view, pages, result, keyword=None, scan_all=False):
             result["position_restored"] = False
 
 
-def run(node, script, pages, restore=False, *, keyword=None, scan_all=False, app="wechat"):
+def run(node, script, pages, restore=False, *, keyword=None, scan_all=False, app="wechat", expected=None):
     source = "search_ocr" if keyword is not None else "history_ocr"
     result = dict(ok=False, app=app, source=source, pages_requested=pages,
                   pages_read=0, initial_count=0, added=[], scroll_pixels=[],
@@ -172,7 +173,7 @@ def run(node, script, pages, restore=False, *, keyword=None, scan_all=False, app
             raise ValueError("Empty keyword")
         window = WeChatWindow(app, include_hidden=True)
         with window.opened(restore):
-            collect(ChatView(window, node, script), pages, result, keyword, scan_all)
+            collect(ChatView(window, node, script), pages, result, keyword, scan_all, expected)
     except (HistoryError, MouseError) as exc:
         result["stop"] = str(exc)
     except Exception as exc:

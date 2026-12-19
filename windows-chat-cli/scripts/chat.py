@@ -1,125 +1,378 @@
+"""Public interface. Validate all arguments before opening a desktop connection."""
+from dataclasses import dataclass
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import unicodedata
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+if __name__ == "__main__" and (Path(__file__).resolve().parents[1] / "SHARED").is_file():
+    from shared_entry import launch
+    sys.exit(launch())
+
+from bridge_contract import DESKTOP, OCR, VERSION, FIELDS, finish, normalize
 
 BASE = Path(__file__).resolve().parent
-HELP = """chat.py qq|feishu check|list|read|history|latest [title] [--pages 1-10]
-chat.py qq switch TITLE
-Use wechat, wxwork or dingtalk for the following commands.
-chat.py wechat check|read [--restore]
-chat.py wechat history [--pages 1-10] [--restore]
-chat.py wechat search KEYWORD [--pages 1-10] [--all] [--restore]
-chat.py wechat list [--restore]
-chat.py wechat switch TITLE [--restore]
-chat.py wechat restore
-Examples:
-  chat.py wxwork list --restore
-  chat.py wxwork history --pages 5
+RUNTIME = BASE.parents[1] / "runtime"
+if (RUNTIME / "python/python.exe").is_file() and (
+        (RUNTIME / "python/python.exe").resolve() == Path(sys.executable).resolve()
+        or RUNTIME.parent.parent == Path.home() / ".local/share/chatbridge/releases"):
+    os.environ["QQCLI_NODE"] = str(RUNTIME / "node.exe")
+    os.environ["CHATBRIDGE_AGENTMOUSE"] = str(RUNTIME / "mouse/mcp-server.mjs")
+    os.environ.setdefault("CHATBRIDGE_LOCAL_OCR", "1")
+COMMON = ("status", "list", "check", "read", "history", "search")
+COMMANDS = {"qq": (*COMMON, "latest", "switch", "minimize"),
+            "feishu": (*COMMON, "latest", "switch"),
+            **{app: (*COMMON, "switch", "restore") for app in OCR}}
+HELP = """ChatBridge - one JSON object per operation. Usage:
+  chat.py --version | doctor | capabilities [APP]
+  chat.py --stdin-json    read one UTF-8 argument array, e.g. ["qq","status"]
+  chat.py APP status   (no reveal, click, scroll, screenshot or body output)
+  chat.py qq|feishu check|list
+  chat.py qq|feishu read [TITLE] | switch TITLE
+  chat.py qq|feishu history [TITLE] [--pages 1-10] | latest
+  chat.py qq|feishu search KEYWORD
+  chat.py qq minimize
+  chat.py wechat check|list|read [--restore]
+  chat.py wechat history [--pages 1-10] [--restore]
+  chat.py wechat search KEYWORD [--pages 1-10] [--all] [--restore]
+  chat.py wechat switch TITLE [--restore] | restore
+  Replace wechat with wxwork or dingtalk. Examples:
+  chat.py wxwork history --pages 2 --expect TITLE --count-only
   chat.py dingtalk search KEYWORD --all --pages 3
-  chat.py dingtalk switch TITLE
-  WeCom and DingTalk use Windows Simplified Chinese OCR at 150% scaling.
-  DingTalk switching requires AgentMouse on the current virtual desktop.
-  search returns matching OCR lines from the first matching view, or all
-  requested views with --all. list/switch use visible sidebar names only.
-  restore brings an existing hidden or minimized chat window to the background.
-  Read the open conversation, oldest lines first. Default: 3 views
-  including the current view. Attempts to return to the starting position.
-  --restore temporarily shows a minimized or tray-hidden window behind other apps.
-  For hidden QQ and Feishu, use read without --restore. No window is shown.
-  Check window_before and window_after. A temporary tray read returns hidden for both.
-  JSON output. Exit 2: usage or prerequisite error. Exit 4: operation failed."""
+  chat.py qq search KEYWORD --expect TITLE --count-only
+Options:
+  --expect TITLE   exact open header for check, read, search, history or latest.
+                   Never switches. Positional TITLE may switch and mark read.
+  --count-only     omit names and text from list, read, history and search.
+  --local-ocr      WeChat check/read/history/search using native Windows OCR.
+  --json           optional. Operations already return JSON.
+  QQ and Feishu search only loaded text. History requests additional batches
+  (default 1). QQ history/latest need foreground. Minimize changes window state.
+  OCR pages include the starting view (default 3). Search stops on first
+  matching view unless --all. Check position_restored and window_after.
+  --restore may briefly show the window. Standalone restore leaves it visible.
+  No complete-history or time-range guarantee. No sending or login.
+  Exit 0: success. Exit 2: usage or missing dependency. Exit 4: failed operation."""
 
 
-def error(msg):
-    print(json.dumps(dict(ok=False, error=msg)))
-    sys.exit(2)
+class Usage(ValueError):
+    pass
+
+
+@dataclass
+class Request:
+    app: str
+    command: str
+    name: str | None = None
+    expect: str | None = None
+    keyword: str | None = None
+    pages: int | None = None
+    count_only: bool = False
+    restore: bool = False
+    scan_all: bool = False
+    local_ocr: bool = False
+
+
+def unsafe_string(value):
+    # Keep ZWJ emoji sequences and non-breaking spaces in literal chat names.
+    return not isinstance(value, str) or any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp")
+                                            for c in value)
+
+
+def argument(value):
+    if (not value.strip() or value.startswith("--") or len(value) > 1024
+            or unsafe_string(value)):
+        raise Usage("Provide a nonempty title or keyword")
+    return value
+
+
+def parse(args):
+    if len(args) < 2:
+        raise Usage("Use --help")
+    app, op, *rest = args
+    if op not in COMMANDS.get(app, ()):
+        raise Usage("Unsupported app or command")
+    req = Request(app, op)
+    if op == "search":
+        req.keyword = argument(rest.pop(0) if rest else "")
+        if not normalize(req.keyword):
+            raise Usage("Empty keyword")
+    elif op == "switch":
+        req.name = argument(rest.pop(0) if rest else "")
+    elif app in DESKTOP and op in ("read", "history") and rest and not rest[0].startswith("--"):
+        req.name = argument(rest.pop(0))
+    if op == "history" or (op == "search" and app in OCR):
+        req.pages = 1 if app in DESKTOP else 3
+    used = set()
+    while rest:
+        option = rest.pop(0)
+        if option in used:
+            raise Usage("Repeated option")
+        used.add(option)
+        if option == "--pages" and req.pages is not None and rest:
+            value = rest.pop(0)
+            if value not in {str(n) for n in range(1, 11)}:
+                raise Usage("Use --pages 1-10")
+            req.pages = int(value)
+        elif option == "--expect" and not req.name and op in ("check", "read", "search", "history", "latest") and rest:
+            req.expect = argument(rest.pop(0))
+        elif option == "--count-only" and op in ("read", "search", "history", "list"):
+            req.count_only = True
+        elif option == "--local-ocr" and app == "wechat" and op in ("check", "read", "history", "search"):
+            req.local_ocr = True
+        elif option == "--restore" and app in OCR and op not in ("status", "restore"):
+            req.restore = True
+        elif option == "--all" and op == "search" and app in OCR:
+            req.scan_all = True
+        else:
+            raise Usage("Unexpected argument or missing value. Use --help")
+    return req
 
 
 def wechat_args(op, args):
-    args = args.copy()
-    restore = bool(args) and "--restore" in (args[0], args[-1])
-    if restore:
-        args.remove("--restore")
-    if op == "history":
-        if not args:
-            return restore, 3
-        if (len(args) == 2 and args[0] == "--pages"
-                and args[1] in {str(i) for i in range(1, 11)}):
-            return restore, int(args[1])
-        error("Use history [--pages 1-10] [--restore] for the open chat")
-    if args or op not in ("check", "read"):
-        error("Use check, read, list, switch, history, search or restore")
-    return restore, None
+    request = parse(["wechat", op, *args])
+    return request.restore, request.pages
 
 
-def parse_wechat(op, args):
-    """Validate all arguments before touching any window or opening AgentMouse."""
-    args = args.copy()
-    value = None
-    scan_all = False
-    if op in ("search", "switch"):
-        if not args or args[0].startswith("--") or not args[0].strip():
-            error("Provide a nonempty keyword or exact visible conversation title")
-        value = args.pop(0).strip()
-    if op == "search" and "--all" in args:
-        if args.index("--all") > 0 and args[args.index("--all") - 1] == "--pages":
-            error("Expected a number after --pages")
-        scan_all = True
-        args.remove("--all")
-    if op in ("list", "switch", "restore"):
-        if args and (args != ["--restore"] or op == "restore"):
-            error("Unexpected argument")
-        return bool(args), None, value, False
-    restore, pages = wechat_args("history" if op == "search" else op, args)
-    return restore, pages, value, scan_all
+def capabilities(app=None):
+    if app is not None and app not in COMMANDS:
+        raise Usage("Unknown app")
+    clients = {}
+    for key in ([app] if app else COMMANDS):
+        desktop = key in DESKTOP
+        clients[key] = dict(commands=COMMANDS[key], search="loaded" if desktop else "ocr_views",
+                            page_unit="additional_batches" if desktop else "views_including_first",
+                            default_pages=1 if desktop else 3, max_pages=10,
+                            tray="loaded_only" if desktop else "explicit_temporary_restore",
+                            switch_states=(["foreground", "background", "minimized"] if key == "qq"
+                                           else ["foreground", "background"]),
+                            foreground_required=["history", "latest"] if key == "qq" else [],
+                            local_ocr_option=["check", "read", "history", "search"] if key == "wechat" else [],
+                            exact_header_guard=True,
+                            expect=["check", "read", "history", "search"] + (["latest"] if desktop else []),
+                            may_mark_read=["switch"] + (["read_with_title", "history_with_title"] if desktop else []),
+                            on_current_virtual_desktop_for_switch=key == "dingtalk")
+    return dict(ok=True, version=VERSION, apps=clients, sends_messages=False,
+                expect=["check", "read", "history", "search", "latest"],
+                count_only=["list", "read", "search", "history"],
+                complete_history=False, time_range_verified=False)
 
 
-def main(args):
+def node_path():
+    return shutil.which(os.getenv("QQCLI_NODE") or "node")
+
+
+def runtime_info():
+    from shared_entry import HOME, BUILD
+    folder = BASE.parents[1]
+    shared = folder.parent == HOME / "releases" and bool(BUILD.fullmatch(folder.name))
+    return dict(shared=shared, build=folder.name if shared else None)
+
+
+def doctor():
+    """Probe prerequisites only. Do not initialize a chat or mouse controller."""
+    from agentmouse_client import server_path, MouseError
+    try:
+        mouse = server_path().is_file()
+    except MouseError:
+        mouse = False
+    ps = shutil.which("powershell.exe")
+    bundled = (BASE / "uia-deps" / "comtypes" / "__init__.py").is_file()
+    info = dict(windows=sys.platform == "win32", python=sys.version.split()[0],
+                powershell=bool(ps), node=bool(node_path()), agentmouse_file=mouse,
+                dsh_file=Path(os.getenv("QQCLI_DSH_SERVER") or
+                              r"C:\Tools\DshComputerUse\mcp\server.mjs").is_file(),
+                comtypes="bundled" if bundled else "installed" if importlib.util.find_spec("comtypes")
+                else "missing", chinese_ocr=None)
+    if info["windows"] and ps:
+        probe = ("$ErrorActionPreference='Stop';"
+                 "$o=[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime];"
+                 "$l=[Windows.Globalization.Language,Windows.Foundation,ContentType=WindowsRuntime];"
+                 "if($o::TryCreateFromLanguage($l::new('zh-Hans'))){'yes'}else{'no'}")
+        try:
+            proc = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", probe],
+                                  timeout=12, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            if not proc.returncode:
+                info["chinese_ocr"] = proc.stdout.strip() == b"yes"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return dict(ok=True, version=VERSION, dependencies=info,
+                clients_checked=False, scope="dependencies_only", **runtime_info())
+
+
+def desktop_process(req, args):
+    # This subprocess cannot own a temporary restore. OCR cleanup runs in the parent.
+    if sys.platform != "win32":
+        return dict(ok=False, error="windows_required"), 4
+    if not ((BASE / "uia-deps" / "comtypes" / "__init__.py").is_file()
+            or importlib.util.find_spec("comtypes")):
+        return dict(ok=False, code="missing_dependency", error="Install comtypes==1.5.0"), 2
+    flags = (["-E"] if sys.flags.ignore_environment else []) + (["-s"] if sys.flags.no_user_site else [])
+    result = subprocess.run([sys.executable, "-B", *flags, "-X", "utf8", BASE / "probe.py"],
+                            input=json.dumps(args).encode("ascii"), capture_output=True,
+                            timeout=50 + 10 * (req.pages or 1),
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return dict(ok=False, error="invalid_response"), 4
+    if (not isinstance(data, dict) or type(data.get("ok")) is not bool
+            or result.returncode != (0 if data["ok"] else 4)
+            or data.get("app") != req.app or data.get("operation") != req.command
+            or data.get("version") != VERSION):
+        return dict(ok=False, code="invalid_response", error="invalid_response"), 4
+    if data["ok"]:
+        sources = ("qq_msaa",) if req.app == "qq" else ("feishu_msaa", "feishu_uia")
+        valid_state = ("foreground", "background", "minimized", "hidden")
+        if (data.get("source") not in sources
+                or data.get("window_before") not in valid_state
+                or data.get("window_after") not in valid_state
+                or data.get("temporarily_restored") is not False
+                or (req.command != "status" and any(type(data.get(k)) is not bool
+                                                   for k in ("click_attempted", "clicked")))
+                or (data.get("click_attempted") and not req.name)
+                or (data.get("click_attempted", False) is not data.get("clicked", False))
+                or (req.command == "switch" and data.get("switched") is not data.get("clicked"))
+                or (req.app == "qq" and req.command in ("history", "latest")
+                    and data["window_before"] != "foreground")):
+            return dict(ok=False, error="invalid_response"), 4
+    return data, result.returncode
+
+
+def ocr(req):
+    app, op, name, restore = req.app, req.command, req.name, req.restore
+    if (app == "wechat" and op in ("check", "read", "history", "search")
+            and os.environ.get("CHATBRIDGE_LOCAL_OCR") == "1"):
+        req.local_ocr = True
+    if op == "status":
+        from wechat_restore import WeChatWindow, reserve_window
+        window = WeChatWindow(app, include_hidden=True)
+        with reserve_window(window.hwnd):
+            window.verify_return()
+            return dict(ok=True, requires_restore=window.initial_state in ("hidden", "minimized"),
+                        **window.report())
+    if app == "wechat" and (op == "list" or ((restore or req.local_ocr) and op in ("check", "read"))):
+        from corporate import run
+        return run(app, op, name, restore)
+    node = node_path() if app == "wechat" and not req.local_ocr else None
+    if app == "wechat" and not node and not req.local_ocr:
+        raise Usage("Install Node.js or set QQCLI_NODE")
+    if req.pages is not None:
+        from wechat_history import run
+        return run(node, BASE / "visible.mjs", req.pages, restore, keyword=req.keyword,
+                   scan_all=req.scan_all, app=app, expected=req.expect)
+    if app != "wechat":
+        from corporate import run
+        return run(app, op, name, restore)
+    if op in ("switch", "restore"):
+        from wechat_actions import run
+        return run(node, BASE / "visible.mjs", op, name, restore)
+    from wechat_restore import WeChatWindow
+    from wechat_frames import ChatView
+    window = WeChatWindow(include_hidden=True)
+    with window.opened(False):
+        view = ChatView(window, node, BASE / "visible.mjs")
+        view.frame()
+        data = window.ocr(node, BASE / "visible.mjs", op)
+        view.frame()
+    return dict(data, **window.report())
+
+
+def execute(args, desktop):
+    if args in (["--help"], ["-h"]):
+        return dict(ok=True, help=HELP), 0
+    if args == ["--version"]:
+        return dict(ok=True, version=VERSION, **runtime_info()), 0
+    if args == ["doctor"]:
+        return doctor(), 0
+    if args[:1] == ["capabilities"] and len(args) < 3:
+        return capabilities(*args[1:]), 0
+    req = parse(args)
+    op = req.command
+    if op == "check" and req.expect:
+        # Use the same guarded and redacted read path for every adapter.
+        # This is a single dispatch and cannot initiate a switch.
+        data, status = execute([req.app, "read", *args[2:], "--count-only"], desktop)
+        data["operation"] = op
+        if data.get("ok") is True:
+            data.update(body_checked=True, text_count=data["count"])
+            if req.app in DESKTOP:
+                data[FIELDS[req.app]] = data["count"]
+        return data, status
+    try:
+        if req.app in DESKTOP and desktop is None:
+            raw, status = desktop_process(req, args)
+            if status == 2:
+                return dict(ok=False, code="missing_dependency",
+                            error="Install comtypes==1.5.0 or use the bundled Skill"), 2
+            if status and raw.get("ok"):
+                raw = dict(ok=False, error="invalid_response")
+        elif desktop:
+            if op == "search":
+                req.command = "read"
+            raw = desktop(req)
+        else:
+            raw = ocr(req)
+    except ValueError as exc:
+        if isinstance(exc, Usage):
+            raise
+        raw = dict(ok=False, error=str(exc))
+    expected = req.expect or req.name
+    data = finish(req.app, op, raw, expected=expected, keyword=req.keyword,
+                  pages=req.pages, scan_all=req.scan_all, count_only=req.count_only)
+    return data, 0 if data["ok"] else 4
+
+
+def stdin_args(stream):
+    try:
+        raw = stream.read(16385)
+        if not raw or len(raw) > 16384:
+            raise ValueError()
+        args = json.loads(raw.decode("utf-8-sig"))
+        if (not isinstance(args, list) or not 1 <= len(args) <= 16
+                or any(unsafe_string(value) or value == "--stdin-json" for value in args)):
+            raise ValueError()
+        return args
+    except (ValueError, RecursionError):
+        raise Usage("Expected one UTF-8 JSON string array of CLI arguments") from None
+
+
+def main(args, *, desktop=None):
+    args = list(args)
     if args in (["--help"], ["-h"]):
         print(HELP)
         return 0
-    if len(args) < 2:
-        error("Use --help")
-    app, op, *rest = args
-    if app in ("qq", "feishu"):
-        if op not in ("list", "check", "read", "history", "latest") and not (app == "qq" and op == "switch"):
-            error("Unsupported command")
-        if op in ("list", "check", "latest") and rest:
-            error("Unexpected argument")
-        cmd = [sys.executable, BASE / ("qqwin.py" if app == "qq" else "feishu.py"), op, *rest]
-    elif app in ("wechat", "wxwork", "dingtalk"):
-        restore, pages, value, scan_all = parse_wechat(op, rest)
-        if app == "wechat" and restore and op in ("check", "read", "list"):
-            # One in-memory frame lets us hide again before local recognition.
-            from corporate import run
-            result = run(app, op, value, restore)
-            print(json.dumps(result))
-            return 0 if result["ok"] else 4
-        node = shutil.which(os.getenv("QQCLI_NODE") or "node") if app == "wechat" else None
-        if app == "wechat" and not node:
-            error("Install Node.js or set QQCLI_NODE")
-        if pages is not None:
-            from wechat_history import run
-            result = run(node, BASE / "visible.mjs", pages, restore, keyword=value, scan_all=scan_all, app=app)
-            print(json.dumps(result))
-            return 0 if result["ok"] else 4
-        if app != "wechat":
-            from corporate import run
-            result = run(app, op, value, restore)
-            print(json.dumps(result))
-            return 0 if result["ok"] else 4
-        if op in ("list", "switch", "restore"):
-            from wechat_actions import run
-            result = run(node, BASE / "visible.mjs", op, value, restore)
-            print(json.dumps(result))
-            return 0 if result["ok"] else 4
-        cmd = [node, BASE / "visible.mjs", app, op]
-    else:
-        error("Unknown app")
-    return subprocess.run(cmd, env=dict(os.environ, PYTHONUTF8="1")).returncode
+    try:
+        if args in (["--json", "--stdin-json"], ["--stdin-json", "--json"]):
+            args = ["--stdin-json"]
+        if args == ["--stdin-json"]:
+            if sys.stdin.isatty():
+                raise Usage("Pipe a UTF-8 JSON argument array to --stdin-json")
+            args = stdin_args(sys.stdin.buffer)
+        if args[:1] == ["--json"]:
+            args.pop(0)
+        elif args[-1:] == ["--json"]:
+            args.pop()
+        data, status = execute(args, desktop)
+    except Usage as exc:
+        code = "missing_dependency" if "QQCLI_NODE" in str(exc) else "invalid_arguments"
+        data, status = dict(ok=False, code=code, error=str(exc)), 2
+    except subprocess.TimeoutExpired:
+        data, status = dict(ok=False, code="backend_timeout", error="backend_timeout",
+                            next_action="check_current_before_retry"), 4
+    except KeyboardInterrupt:
+        data, status = dict(ok=False, code="interrupted", error="interrupted"), 4
+    except Exception:
+        data, status = dict(ok=False, code="backend_error", error="backend_error"), 4
+    print(json.dumps(data, ensure_ascii=True, allow_nan=False))
+    return status
 
 
 if __name__ == "__main__":

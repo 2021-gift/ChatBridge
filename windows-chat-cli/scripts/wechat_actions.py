@@ -61,6 +61,24 @@ def select_row(rows, target):
     return hits[0]
 
 
+def confirm_target(rows, title, target):
+    """Reject duplicate names including a literal name that looks like a member count."""
+    if not title_matches(title, target):
+        raise MouseError("switch_title_mismatch")
+    select_row(rows, target)
+    if sum(title_matches(title, row["name"]) for row in rows) != 1:
+        raise MouseError("ambiguous_title")
+
+
+def require_delivery(receipt):
+    # Older agents omit the focus fields. Native focus checks still run separately.
+    if (receipt.get("foregroundUnchanged", True) is not True
+            or receipt.get("keyboardFocusUnchanged", True) is not True
+            or receipt.get("keyboardFocusChanged", False) is not False
+            or receipt.get("buttonReleased") is not True or receipt.get("inputDelivered") is not True):
+        raise MouseError("switch_unconfirmed")
+
+
 def read_area(client, view, region):
     view.frame()
     window_id = str(view.window.hwnd)
@@ -90,10 +108,13 @@ def operate(client, view, target):
     current = header_title(client, view)
     rows, _ = sidebar(client, view)
     if target is None:
+        if sum(title_matches(current, row["name"]) for row in rows) != 1:
+            current = None
         return dict(current=current, items=[r["name"] for r in rows], count=len(rows))
     if sum(compact(r["name"]) == compact(target) for r in rows) > 1:
         raise MouseError("ambiguous_title")
     if title_matches(current, target):
+        confirm_target(rows, current, target)
         return dict(title=current, switched=False, verified=True)
     candidate = select_row(rows, target)
     # Re-observe just before the only allowed click. A new message can reorder rows.
@@ -105,19 +126,27 @@ def operate(client, view, target):
         raise MouseError("input_not_allowed")
     view.frame()
     x, y = view.rect[:2]
+    from corporate import active_focus
+    focus = active_focus(view.window.u)
+    view.window.click_attempted = True
     receipt = client.call("click", windowId=str(view.window.hwnd),
                           observationId=data["observationId"], x=x + hit["x"],
                           y=y + hit["y"], verify=True, keepObservation=False)
-    if (receipt.get("foregroundUnchanged") is False or receipt.get("keyboardFocusUnchanged") is False
-            or receipt.get("buttonReleased") is not True or receipt.get("inputDelivered") is not True):
-        raise MouseError("switch_unconfirmed")
+    require_delivery(receipt)
+    view.window.clicked = True
     time.sleep(.55)
+    if active_focus(view.window.u) != focus:
+        raise MouseError("foreground_changed")
     after = ChatView(view.window, view.node, view.script)
     if after.rect != view.rect or after.frame().header == view.header:
         raise MouseError("switch_unconfirmed")
     title = header_title(client, after)
     if not title_matches(title, target):
         raise MouseError("switch_title_mismatch")
+    new_rows, _ = sidebar(client, after)
+    confirm_target(new_rows, title, target)
+    if active_focus(view.window.u) != focus:
+        raise MouseError("foreground_changed")
     return dict(title=title, switched=True, verified=True)
 
 
@@ -186,7 +215,7 @@ def run(node, script, operation, target=None, restore=False):
             if operation == "restore":
                 payload = restore_existing(client)
             else:
-                window = WeChatWindow(include_hidden=restore)
+                window = WeChatWindow(include_hidden=True)
                 if restore and (window.was_minimized or window.was_hidden):
                     require_idle(client)
                 with window.opened(restore, client=client):

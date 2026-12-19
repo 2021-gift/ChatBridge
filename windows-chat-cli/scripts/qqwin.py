@@ -1,151 +1,313 @@
-import ctypes as c,sys,time
-from pathlib import Path
-sys.path.insert(0,str(Path(__file__).parent/'uia-deps'))
-import comtypes.client as cc
-from comtypes import GUID
-u=c.windll.user32
-u.SetProcessDPIAware()
-import subprocess,json,re,argparse
-parser=argparse.ArgumentParser()
-parser.add_argument('command',choices=['list','check','read','switch','history','latest'])
-parser.add_argument('name',nargs='?')
-parser.add_argument('--pages',type=int,default=1,choices=range(1,11))
-args=parser.parse_args()
-def fail(s):
- print(json.dumps(dict(ok=False,error=s)))
- sys.exit(4)
-acc=cc.GetModule('oleacc.dll')
-def find_window():
- global h
- ids=set(map(int,subprocess.check_output(['powershell.exe','-NoProfile','-Command','(Get-Process QQ -ErrorAction SilentlyContinue).Id'],creationflags=subprocess.CREATE_NO_WINDOW,timeout=8).split()))
- if not ids:fail('QQ is not running in this desktop session')
- handles=[]
- @c.WINFUNCTYPE(c.c_int,c.c_void_p,c.c_void_p)
- def collect(hwnd,_):
-  pid=c.c_ulong()
-  u.GetWindowThreadProcessId(hwnd,c.byref(pid))
-  if pid.value in ids:
-   cls=c.create_unicode_buffer(128)
-   u.GetClassNameW(hwnd,cls,128)
-   if cls.value=='Chrome_WidgetWin_1':handles.append(hwnd)
-  return 1
- u.EnumWindows(collect,0)
- for visible in (True,False):
-  for attempt in range(2):
-   matches=[]
-   for h in handles:
-    if bool(u.IsWindowVisible(h))!=visible:continue
-    try:
-     refresh()
-     if at(side).accChildCount:matches.append(h)
-    except Exception:continue
-   if len(matches)>1:fail('Multiple QQ chat windows with sidebars')
-   if matches:
-    h=matches[0]
-    refresh()
-    return
-   if handles:time.sleep(.35)
- fail('QQ chat sidebar unavailable. Check login, chat tab and accessibility in the same Windows session')
-def state():
- if not u.IsWindowVisible(h):return 'hidden'
- if u.IsIconic(h):return 'minimized'
- return 'foreground' if u.GetForegroundWindow()==h else 'background'
-def walk(n,p=()):
- yield p,n
- for i in range(1,n.accChildCount+1):
-  try: child=n.accChild(i).QueryInterface(acc.IAccessible)
-  except Exception:continue
-  yield from walk(child,p+(i,))
-base=(1,1,1,1,1,1,2,1,2,5)
-def at(p):
- n=obj
- for i in p:n=n.accChild(i).QueryInterface(acc.IAccessible)
- return n
-side=base+(1,1,3,1)
-chat=base+(2,2,1,3,1,1)
-def scroll(n,bottom=False):
- from comtypes import IUnknown,COMMETHOD,HRESULT
- class Service(IUnknown):
-  _iid_=GUID('{6D5140C1-7436-11CE-8034-00AA006009FA}')
-  _methods_=[COMMETHOD([],HRESULT,'QueryService',(['in'],c.POINTER(GUID),'sid'),(['in'],c.POINTER(GUID),'iid'),(['out'],c.POINTER(c.c_void_p),'res'))]
- class IA2(acc.IAccessible):
-  _iid_=GUID('{E89F726E-C4F4-4C19-BB19-B647D7FA8478}')
-  _methods_=[COMMETHOD([],HRESULT,'slot'+str(i)) for i in range(4)]+[COMMETHOD([],HRESULT,'scrollTo',(['in'],c.c_int,'edge'))]
- ptr=n.QueryInterface(Service).QueryService(c.byref(acc.IAccessible._iid_),c.byref(IA2._iid_))
- c.cast(ptr,c.POINTER(IA2)).scrollTo(3 if bottom else 2)
- time.sleep(1)
-def refresh():
- global obj
- obj=c.POINTER(acc.IAccessible)()
- c.oledll.oleacc.AccessibleObjectFromWindow(h,-4,c.byref(acc.IAccessible._iid_),c.byref(obj))
-def title():
- try:
-  p=base+(2,1,2,1)
-  if re.fullmatch(r'[(（]\d+[)）]',at(p+(2,)).accName(0)):
-   return at(p+(1,)).accName(0)
- except Exception:pass
-def blocks():
- if title()!=target:fail('Group changed')
- result=[]
- for i in range(1,at(chat).accChildCount+1):
-  texts=[n.accName(0) for p,n in walk(at(chat+(i,))) if n.accRole(0)==41 and n.accName(0)]
-  if texts:result.append(texts)
- if title()!=target:fail('Group changed')
- return result
-def run():
- global target
- items={}
- for i in range(1,at(side).accChildCount+1):
-  try:
-   name=at(side+(i,1,2,1)).accName(0)
-   if name:items[i]=name
-  except Exception:pass
- if not items:fail('No accessible sidebar')
- if args.command=='list':return dict(current=title(),items=items)
- if args.command=='switch' and not args.name:fail('Use exact group name')
- if args.name and args.name!=title():
-  hits=[i for i,t in items.items() if t==args.name]
-  if len(hits)!=1:fail('No unique match')
-  row=at(side+(hits[0],))
-  if row.accDefaultAction(0) not in ('点击','单击','click','Click'):fail('Unexpected action')
-  row.accDoDefaultAction(0)
-  time.sleep(2)
-  refresh()
- target=title()
- if not target or args.name and args.name!=target:fail('Group not confirmed')
- if args.command=='switch':return dict(title=target)
- if args.command=='latest':
-  for i in range(15):
-   if title()!=target:fail('Group changed')
-   scroll(at(chat+(at(chat).accChildCount,)),True)
-   _,y,_,height=at(chat).accLocation(0)
-   _,top,_,size=at(chat[:-1]).accLocation(0)
-   if y+height<=top+size+4:return dict(bottom=True)
-  fail('Bottom unconfirmed')
- data=blocks()
- if not data:fail('No text')
- if args.command=='check':return dict(conversations=len(items),blocks=len(data),minimized=bool(u.IsIconic(h)))
- added=[]
- stop=None
- if args.command=='history':
-  for _ in range(args.pages):
-   scroll(at(chat+(1,)))
-   refresh()
-   older=blocks()
-   matches=[k for k in range(1,min(len(data),len(older))+1) if older[-k:]==data[:k]]
-   if not matches:stop='no_overlap';break
-   more=older[:-max(matches)]
-   if not more:stop='no_new_text';break
-   added.append(len(more))
-   data=more+data
- return dict(title=target,blocks=data,added=added,stop=stop)
-try:
- find_window()
- before=state()
- result=run()
- after=state()
- if args.command in ('check','list','read') and not args.name and after!=before:
-  fail('QQ window state changed')
- print(json.dumps(dict(ok=True,window_before=before,window_after=after,temporarily_restored=False,**result)))
-except Exception as e:fail(type(e).__name__+' accessibility layout unavailable')
+"""QQ Windows adapter. Only group headers with a member count are eligible."""
+from ctypes import wintypes as wt
+import ctypes as ct
+import re
+import subprocess
+import sys
+import time
 
+from accessibility import at, attributes, identity, obj, scroll, text_elements, text_nodes, u
+from qq_session import Refused, Session, preview_matches_row, unique
+from wechat_restore import class_name, reserve_window
+
+BASE = (1, 1, 1, 1, 1, 1, 2, 1, 2, 5)
+SIDE = BASE + (1, 1, 3, 1)
+CHAT = BASE + (2, 2, 1, 3, 1, 1)
+HEADER = BASE + (2, 1, 2)
+ROW_NAME = (1, 2, 1)
+GROUP_SIZE = re.compile(r"\s*(?:\(\s*\d+\s*\)|（\s*\d+\s*）)\s*")
+
+
+def candidates():
+    ids = set(map(int, subprocess.check_output([
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        "Get-Process QQ -ErrorAction SilentlyContinue | ForEach-Object {$_.Id}; exit 0"
+    ], timeout=8, creationflags=subprocess.CREATE_NO_WINDOW).split()))
+    if not ids:
+        raise Refused("qq_not_running")
+    result = []
+
+    @ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def visit(hwnd, _):
+        pid, handle = wt.DWORD(), wt.HWND(hwnd)
+        u.GetWindowThreadProcessId(handle, ct.byref(pid))
+        if pid.value in ids and class_name(u, handle) == "Chrome_WidgetWin_1":
+            result.append((hwnd, pid.value))
+        return True
+
+    if not u.EnumWindows(visit, 0):
+        raise Refused("window_enumeration_failed")
+    return result
+
+
+class QQ:
+    def __init__(self, hwnd, pid):
+        self.hwnd, self.pid, self.handle = hwnd, pid, wt.HWND(hwnd)
+        self.captured_ids = ()
+        self.refresh()
+
+    def focus(self):
+        return u.GetForegroundWindow()
+
+    def state(self):
+        pid = wt.DWORD()
+        u.GetWindowThreadProcessId(self.handle, ct.byref(pid))
+        if (pid.value != self.pid or class_name(u, self.handle) != "Chrome_WidgetWin_1"
+                or u.IsHungAppWindow(self.handle) or not u.IsWindowEnabled(self.handle)):
+            return "unavailable"
+        if not u.IsWindowVisible(self.handle):
+            return "hidden"
+        if u.IsIconic(self.handle):
+            return "minimized"
+        return "foreground" if self.focus() == self.hwnd else "background"
+
+    def refresh(self):
+        if self.state() == "unavailable":
+            raise Refused("window_changed")
+        self.root = obj(self.hwnd)
+        self.base = at(self.root, BASE)
+
+    def get(self, path):
+        return at(self.base, path[len(BASE):])
+
+    def title(self):
+        names = set()
+        try:
+            header = self.get(HEADER)
+        except Exception:
+            return None
+        for path in ((1,), (), (1, 1), (2,)):
+            try:
+                pair = at(header, path)
+                count = at(pair, (2,)).accName(0) or ""
+                if GROUP_SIZE.fullmatch(count):
+                    name = at(pair, (1,)).accName(0)
+                    if name and name.strip():
+                        names.add(name)
+            except Exception:
+                continue
+        if len(names) > 1:
+            raise Refused("ambiguous_title")
+        return next(iter(names), None)
+
+    def empty(self):
+        try:
+            area = self.get(BASE + (2, 2, 1))
+            return (self.get(BASE + (2, 1)).accChildCount == 0
+                    and area.accChildCount == 1 and at(area, (1,)).accRole(0) == 40)
+        except Exception:
+            return False
+
+    @staticmethod
+    def message_id(row):
+        attrs = attributes(row)
+        key = attrs.get("id", "")
+        if ("ml-item" not in attrs.get("class", "").split()
+                or not re.fullmatch(r"[0-9]{10,24}", key)):
+            raise Refused("pane_unconfirmed")
+        return key
+
+    def anchor(self):
+        # Chromium may reconstruct the accessibility tree before replacing the
+        # messages. Use the actual ml-item IDs, never COM pointer addresses.
+        try:
+            pane = self.get(CHAT)
+            n = pane.accChildCount
+            if not 1 <= n <= 1000:
+                return None
+            ids = tuple(self.message_id(at(pane, (i,))) for i in range(1, n + 1))
+            if len(set(ids)) != n:
+                return None
+            return identity(pane), ids
+        except Exception:
+            return None
+
+    def selected(self, name):
+        sidebar = self.get(SIDE)
+        count = sidebar.accChildCount
+        if not 1 <= count <= 500:
+            raise Refused("sidebar_unavailable")
+        selected = []
+        for i in range(1, count + 1):
+            row = at(sidebar, (i,))
+            if "recent-contact-item--selected" in attributes(row).get("class", "").split():
+                selected.append(at(row, ROW_NAME).accName(0))
+        return selected == [name]
+
+    def preview_matches(self, name, blocks):
+        """Validate the latest row against the selected card at the start of any read."""
+        row = self.get(SIDE + (unique(self.items(), name),))
+        if (at(row, ROW_NAME).accName(0) != name or
+                "recent-contact-item--selected" not in attributes(row).get("class", "").split()):
+            return False
+        info = at(row, (1, 2))
+        if not 1 <= info.accChildCount <= 12:
+            return False
+        def field(parent, token):
+            values = []
+            if not 0 <= parent.accChildCount <= 32:
+                raise Refused("tree_limit")
+            for i in range(1, parent.accChildCount + 1):
+                node = at(parent, (i,))
+                if token in attributes(node).get("class", "").split():
+                    values.append(node)
+            if len(values) > 1:
+                raise Refused("content_unconfirmed")
+            return values[0] if values else None
+
+        def labels(node):
+            return [t for _, t in text_nodes(node, [128])] if node is not None else []
+
+        preview = labels(field(info, "summary-main"))
+        card_time = labels(field(info, "secondary-info"))
+        if not preview or not blocks or not self.captured_ids:
+            return False
+        pane = self.get(CHAT)
+        last = at(pane, (pane.accChildCount,))
+        if self.message_id(last) != self.captured_ids[-1] or labels(last) != blocks[-1]:
+            return False
+        # Only trust the actual author slot. A role badge or a quoted name
+        # elsewhere in the block must not satisfy the sender comparison.
+        message = field(last, "message")
+        if message is None:
+            return False
+        row_time = labels(field(message, "message__timestamp"))
+        nested = field(message, "message")
+        container = field(nested if nested is not None else message, "message-container")
+        if container is None or len(card_time) > 1 or len(row_time) > 1:
+            return False
+        author = labels(field(container, "user-name"))
+        content = labels(field(container, "message-content__wrapper"))
+        if (not content or blocks[-1][-len(content):] != content
+                or len(content) != len(preview) - int(len(preview) > 1)):
+            return False
+        if len(preview) > 1 and not author:
+            return False
+        return preview_matches_row(preview, [*author[:1], *content],
+                                   card_time=next(iter(card_time), None),
+                                   row_time=next(iter(row_time), None),
+                                   author=next(iter(author), None))
+
+    def items(self):
+        sidebar = self.get(SIDE)
+        count = sidebar.accChildCount
+        if not 1 <= count <= 500:
+            raise Refused("sidebar_unavailable")
+        result = {}
+        for i in range(1, count + 1):
+            try:
+                name = at(sidebar, (i, *ROW_NAME)).accName(0)
+            except Exception:
+                continue
+            if name and name.strip():
+                result[i] = name
+        return result
+
+    def action(self, index, name):
+        row = self.get(SIDE + (index,))
+        original = identity(row)
+
+        def invoke():
+            candidate = self.get(SIDE + (index,))
+            if (identity(candidate) != original or candidate.accRole(0) != 20
+                    or at(candidate, ROW_NAME).accName(0) != name):
+                raise Refused("sidebar_moved")
+            if candidate.accDefaultAction(0) not in ("点击", "单击", "click", "Click"):
+                raise Refused("unexpected_action")
+            return candidate.accDoDefaultAction(0)
+        return invoke
+
+    def rendered_ids(self):
+        # Obtain identities without ever requesting text in the previous pane.
+        ids = tuple(identity(n) for n in text_elements(self.get(CHAT), [12000]))
+        if not ids or len(ids) != len(set(ids)):
+            raise Refused("pane_unconfirmed")
+        return frozenset(ids)
+
+    def blocks(self):
+        pane = self.get(CHAT)
+        count, budget, result = pane.accChildCount, [12000], []
+        captured, controls = [], []
+        if not 1 <= count <= 1000:
+            raise Refused("no_text" if count == 0 else "tree_limit")
+        for i in range(1, count + 1):
+            row = at(pane, (i,))
+            key = self.message_id(row)
+            texts = []
+            for node, name in text_nodes(row, budget):
+                controls.append(identity(node))
+                texts.append(name)
+            if texts:
+                captured.append(key)
+                result.append(texts)
+        self.captured_ids = tuple(captured)
+        self.rendered_controls = tuple(controls)
+        return result
+
+    def minimize(self):
+        if self.state() not in ("background", "hidden"):
+            raise Refused("window_changed")
+        u.ShowWindow(self.handle, 7)  # SW_SHOWMINNOACTIVE
+
+    def at_bottom(self):
+        _, y, width, height = self.get(CHAT).accLocation(0)
+        _, top, frame_width, size = self.get(CHAT[:-1]).accLocation(0)
+        if min(width, height, frame_width, size) <= 0:
+            raise Refused("geometry_unavailable")
+        return y <= top + 4 and top < y + height <= top + size + 4
+
+    def scroll(self, bottom):
+        pane = self.get(CHAT)
+        count = pane.accChildCount
+        if not 1 <= count <= 1000:
+            raise Refused("no_text")
+        row = at(pane, (count if bottom else 1,))
+        if self.state() != "foreground":
+            raise Refused("foreground_required")
+        scroll(row, bottom)
+
+
+def find_window():
+    windows = candidates()
+    for attempt in range(2):
+        matches = []
+        for hwnd, pid in windows:
+            with reserve_window(hwnd):
+                try:
+                    view = QQ(hwnd, pid)
+                    if view.get(SIDE).accChildCount:
+                        matches.append(view)
+                except Exception:
+                    continue
+        if len(matches) > 1:
+            raise Refused("multiple_qq_windows")
+        if matches:
+            return matches[0]
+        if not attempt and windows:
+            time.sleep(.35)
+    raise Refused("sidebar_unavailable")
+
+
+def run(args):
+    try:
+        view = find_window()
+        with reserve_window(view.hwnd):
+            if args.command == "status":
+                before = view.state()
+                header = bool(view.title())
+                return dict(ok=True, source="qq_msaa", window_before=before, window_after=view.state(),
+                            header_detected=header, requires_restore=False, temporarily_restored=False)
+            return Session(view).run(args.command, args.name, args.pages, args.expect)
+    except Refused as exc:
+        code = str(exc)
+    except ValueError as exc:
+        code = "window_busy" if "Another ChatBridge" in str(exc) else "accessibility_unavailable"
+    except Exception:
+        code = "accessibility_unavailable"
+    return dict(ok=False, error=code, code=code, source="qq_msaa",
+                temporarily_restored=False, clicked=False, click_attempted=False)
+
+
+if __name__ == "__main__":
+    from bridge_contract import desktop_main
+    sys.exit(desktop_main("qq", run))
