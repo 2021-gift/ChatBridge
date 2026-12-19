@@ -117,19 +117,24 @@ const profiles={
 const client=new McpClient();
 try{
  const [exe,width,height,left,top,right,bottom,hx,hy]=profiles[app];
- if(!['check','read'].includes(verb))throw Error('Use check or read');
- const ids=execFileSync('powershell.exe',['-NoProfile','-Command','Get-Process '+exe+' -ErrorAction SilentlyContinue | ForEach-Object {$_.Id};exit 0'],{encoding:'utf8'}).trim().split(/\s+/).map(Number);
+ const frame=app==='wechat'&&verb==='history-frame'&&process.env.CHATBRIDGE_EXPECT_HWND&&process.env.CHATBRIDGE_EXPECT_PID;
+ if(!frame&&!['check','read'].includes(verb))throw Error('Use check or read');
+ const ids=frame?[Number(process.env.CHATBRIDGE_EXPECT_PID)]:execFileSync('powershell.exe',['-NoProfile','-Command','Get-Process '+exe+' -ErrorAction SilentlyContinue | ForEach-Object {$_.Id};exit 0'],{encoding:'utf8',windowsHide:true}).trim().split(/\s+/).map(Number);
  await client.start();
  const ws=(await client.call('windows_computer_use_list_windows')).windows;
  const matches=ws.filter(w=>ids.includes(w.processId)&&!w.minimized&&Math.abs(w.boundingBox.width-width)<6&&Math.abs(w.boundingBox.height-height)<6);
  if(matches.length!==1)throw Error('Open the chat in the tested window size: '+width+'x'+height);
  const w=matches[0],b=w.boundingBox;
+ if(process.env.CHATBRIDGE_EXPECT_HWND && String(w.nativeWindowHandle)!==process.env.CHATBRIDGE_EXPECT_HWND)throw Error('Window changed');
  const o=await client.call('windows_computer_use_ocr',{nativeWindowHandle:w.nativeWindowHandle,language:'zh-Hans',includeScreenshot:false});
  if(!o.ok)throw Error('OCR failed');
  const all=o.lines.map(({text,boundingBox:r})=>({text,x:r.x-b.x,y:r.y-b.y,width:r.width,height:r.height}));
  const header=all.find(l=>Math.abs(l.x-hx)<22&&Math.abs(l.y-hy)<16);
  if(!header||!all.some(l=>l.x>110&&l.x<left&&l.y>110))throw Error('Layout unconfirmed');
  const lines=all.filter(l=>l.x>=left&&l.x+l.width<=right&&l.y>=top&&l.y+l.height<=bottom&&/[\p{L}\d]/u.test(l.text)).sort((a,b)=>a.y-b.y||a.x-b.x);
- if(!lines.length)throw Error('No visible text');
- console.log(JSON.stringify({ok:true,app,source:'visible_ocr',count:lines.length,...(verb==='read'?{title:header.text,lines:lines.map(l=>l.text)}:{})}));
+ if(!frame&&!lines.length)throw Error('No visible text');
+ const result={ok:true,app,source:'visible_ocr',count:lines.length};
+ if(frame)result.viewport_top=top;
+ if(verb!=='check')Object.assign(result,{title:header.text,lines:frame?lines:lines.map(l=>l.text)});
+ console.log(JSON.stringify(result));
 }catch(e){console.log(JSON.stringify({ok:false,error:e.message}));process.exitCode=4}finally{client.close()}

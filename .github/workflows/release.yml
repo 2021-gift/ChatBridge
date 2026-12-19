@@ -1,0 +1,52 @@
+name: Publish ChatBridge
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chatbridge-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Test offline commands and build the Skill
+        run: |
+          python3 -B -m unittest discover -s tests
+          node --check windows-chat-cli/scripts/visible.mjs
+          python3 -B tools/package_skill.py --committed
+          python3 -B tools/publish.py --release-notes > dist/notes.md
+          cd dist && sha256sum -c windows-chat-cli.zip.sha256
+      - name: Publish the tested revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$(cat VERSION)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists. No files were replaced."
+            exit 0
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha > "$RUNNER_TEMP/tag-sha" 2>/dev/null; then
+            [[ "$(cat "$RUNNER_TEMP/tag-sha")" == "$GITHUB_SHA" ]] || exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "ChatBridge $tag" \
+            --notes-file dist/notes.md dist/windows-chat-cli.zip dist/windows-chat-cli.zip.sha256
+          gh release download "$tag" --dir "$RUNNER_TEMP/verified" --pattern 'windows-chat-cli.zip*'
+          cmp dist/windows-chat-cli.zip "$RUNNER_TEMP/verified/windows-chat-cli.zip"
+          cmp dist/windows-chat-cli.zip.sha256 "$RUNNER_TEMP/verified/windows-chat-cli.zip.sha256"

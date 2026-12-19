@@ -12,3 +12,4 @@ uia-deps/
 *.png
 *.jpg
 exports/
+/dist/
