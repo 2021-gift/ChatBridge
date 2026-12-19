@@ -13,7 +13,7 @@ APPROVED = {PREFIX + f for f in SOURCES} | {
     "README.md", "CHANGELOG.md", "VERSION", "requirements.txt", ".gitignore",
     "tools/package_skill.py", "tools/publish.py", ".github/workflows/release.yml",
     "tests/test_cli.py", "tests/test_wechat_actions.py", "tests/test_wechat_history.py",
-    "tests/test_publish.py",
+    "tests/test_publish.py", "tests/test_corporate.py", "tests/test_tray.py",
 }
 PRIVATE = re.compile(
     r"(?i)(?:[a-z]:[\\/]+users[\\/]+(?!public[\\/])|/home/[a-z0-9._-]+/|"
@@ -49,7 +49,7 @@ def notes(current, changelog):
 python windows-chat-cli/install.py "$HOME/.codex/skills"
 ```
 WorkBuddy 可将目标改为 `$HOME/.workbuddy/skills`。同名目录已存在时会停止，请先备份旧版。
-需要 Windows 和 Python 3.10+。安装包内含 comtypes 及其许可。微信的 OCR、DSH 和可选 AgentMouse 需另行安装。
+需要 Windows 和 Python 3.10+。安装包内含 comtypes 及其许可。微信、企业微信和钉钉需要简体中文 OCR。微信常规读取另需 DSH。建议安装 AgentMouse 唤醒托盘中的微信，微信和钉钉切换会话也需要它。
 [配置与使用说明](https://github.com/REPO_NAME/blob/vTAG_NAME/README.md)
 """.replace("REPO_NAME", REPO).replace("TAG_NAME", current)
 

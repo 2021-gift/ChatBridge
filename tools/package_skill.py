@@ -15,9 +15,9 @@ PREFIX = "windows-chat-cli/"
 DEPS = PREFIX + "scripts/uia-deps/"
 SOURCES = ("SKILL.md", "agents/openai.yaml", "install.py") + tuple(
     "scripts/" + name for name in (
-        "chat.py", "qqwin.py", "feishu.py", "probe.py", "visible.mjs",
+        "chat.py", "qqwin.py", "feishu.py", "feishu_uia.py", "probe.py", "visible.mjs",
         "wechat_restore.py", "wechat_history.py", "wechat_frames.py",
-        "agentmouse_client.py", "wechat_actions.py",
+        "agentmouse_client.py", "wechat_actions.py", "corporate.py", "windows_ocr.ps1",
     )
 )
 WHEEL = ("https://files.pythonhosted.org/packages/89/dc/"
@@ -94,7 +94,8 @@ def verify(raw, files):
                 raise ValueError(f"Installation differs at {name}")
         entry = dest / PREFIX / "scripts/chat.py"
         help_text = subprocess.check_output([*python, entry, "--help"])
-        if b"wechat search" not in help_text or b"wechat history" not in help_text:
+        if any(cmd not in help_text for cmd in (b"wechat search", b"wechat history",
+                                                b"wxwork history", b"dingtalk search")):
             raise ValueError("Missing commands")
         if sys.platform == "win32":
             subprocess.run([*python, "-c",

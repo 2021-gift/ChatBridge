@@ -16,7 +16,10 @@ class CliTests(unittest.TestCase):
         self.assertIn(b'wechat history', result.stdout)
 
     def test_reject_unsupported_actions(self):
-        for args in [('wxwork', 'history'), ('dingtalk', 'history'), ('qq', 'send'),
+        for args in [('wxwork', 'history', 'unexpected'), ('dingtalk', 'history', '--pages', '12'),
+                     ('wxwork', 'send'), ('dingtalk', 'send'), ('wxwork', 'search', ''),
+                     ('dingtalk', 'switch', '--restore'), ('wxwork', 'restore', '--restore'),
+                     ('dingtalk', 'list', 'extra'), ('qq', 'send'),
                      ('qq', 'list', 'extra'), ('wechat', 'history', '群聊'),
                      ('wechat', 'history', '--restore', '--restore'),
                      ('wechat', 'history', '--pages', '--restore', '1'),

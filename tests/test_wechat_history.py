@@ -29,6 +29,10 @@ class Window:
     def minimized(self):
         return self.iconic
 
+    def report(self):
+        return dict(temporarily_restored=self.temporarily_restored, minimized_after=self.iconic,
+                    window_before="minimized", window_after="minimized" if self.iconic else "foreground")
+
     @contextmanager
     def opened(self, allow_restore):
         if not allow_restore:

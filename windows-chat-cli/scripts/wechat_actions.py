@@ -186,15 +186,14 @@ def run(node, script, operation, target=None, restore=False):
             if operation == "restore":
                 payload = restore_existing(client)
             else:
-                window = WeChatWindow()
-                if restore and window.was_minimized:
+                window = WeChatWindow(include_hidden=restore)
+                if restore and (window.was_minimized or window.was_hidden):
                     require_idle(client)
-                with window.opened(restore):
+                with window.opened(restore, client=client):
                     with controller(client, allow_input=operation == "switch"):
                         payload = operate(client, ChatView(window, node, script), target)
                     result["controller_paused"] = True
-                if window.minimized() != window.was_minimized:
-                    raise MouseError("window_state_changed")
+                window.verify_return()
         result.update(ok=True, **payload)
     except (MouseError, HistoryError) as exc:
         result["error"] = str(exc)
@@ -202,5 +201,5 @@ def run(node, script, operation, target=None, restore=False):
         result["error"] = str(exc) if type(exc) is ValueError else type(exc).__name__
     finally:
         if window is not None:
-            result.update(temporarily_restored=window.temporarily_restored, minimized_after=window.minimized())
+            result.update(window.report())
     return result

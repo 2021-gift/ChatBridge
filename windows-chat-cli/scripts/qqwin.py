@@ -143,6 +143,9 @@ try:
  find_window()
  before=state()
  result=run()
- print(json.dumps(dict(ok=True,window_before=before,window_after=state(),**result)))
+ after=state()
+ if args.command in ('check','list','read') and not args.name and after!=before:
+  fail('QQ window state changed')
+ print(json.dumps(dict(ok=True,window_before=before,window_after=after,temporarily_restored=False,**result)))
 except Exception as e:fail(type(e).__name__+' accessibility layout unavailable')
 

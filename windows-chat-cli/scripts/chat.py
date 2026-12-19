@@ -8,20 +8,29 @@ import sys
 BASE = Path(__file__).resolve().parent
 HELP = """chat.py qq|feishu check|list|read|history|latest [title] [--pages 1-10]
 chat.py qq switch TITLE
-chat.py wechat|wxwork|dingtalk check|read
+Use wechat, wxwork or dingtalk for the following commands.
 chat.py wechat check|read [--restore]
 chat.py wechat history [--pages 1-10] [--restore]
 chat.py wechat search KEYWORD [--pages 1-10] [--all] [--restore]
 chat.py wechat list [--restore]
 chat.py wechat switch TITLE [--restore]
 chat.py wechat restore
+Examples:
+  chat.py wxwork list --restore
+  chat.py wxwork history --pages 5
+  chat.py dingtalk search KEYWORD --all --pages 3
+  chat.py dingtalk switch TITLE
+  WeCom and DingTalk use Windows Simplified Chinese OCR at 150% scaling.
+  DingTalk switching requires AgentMouse on the current virtual desktop.
   search returns matching OCR lines from the first matching view, or all
   requested views with --all. list/switch use visible sidebar names only.
-  restore brings an existing tray or minimized WeChat window to the background.
-  Read the open WeChat conversation, oldest lines first. Default: 3 views
+  restore brings an existing hidden or minimized chat window to the background.
+  Read the open conversation, oldest lines first. Default: 3 views
   including the current view. Attempts to return to the starting position.
-  --restore temporarily shows a minimized WeChat window behind other apps.
-  JSON output. Exit 2: usage or prerequisite error. Exit 4: read/restore failed."""
+  --restore temporarily shows a minimized or tray-hidden window behind other apps.
+  For hidden QQ and Feishu, use read without --restore. No window is shown.
+  Check window_before and window_after. A temporary tray read returns hidden for both.
+  JSON output. Exit 2: usage or prerequisite error. Exit 4: operation failed."""
 
 
 def error(msg):
@@ -40,9 +49,9 @@ def wechat_args(op, args):
         if (len(args) == 2 and args[0] == "--pages"
                 and args[1] in {str(i) for i in range(1, 11)}):
             return restore, int(args[1])
-        error("Use wechat history [--pages 1-10] [--restore] for the open chat")
+        error("Use history [--pages 1-10] [--restore] for the open chat")
     if args or op not in ("check", "read"):
-        error("Use wechat check, read or history")
+        error("Use check, read, list, switch, history, search or restore")
     return restore, None
 
 
@@ -62,7 +71,7 @@ def parse_wechat(op, args):
         args.remove("--all")
     if op in ("list", "switch", "restore"):
         if args and (args != ["--restore"] or op == "restore"):
-            error("Unexpected WeChat argument")
+            error("Unexpected argument")
         return bool(args), None, value, False
     restore, pages = wechat_args("history" if op == "search" else op, args)
     return restore, pages, value, scan_all
@@ -82,28 +91,32 @@ def main(args):
             error("Unexpected argument")
         cmd = [sys.executable, BASE / ("qqwin.py" if app == "qq" else "feishu.py"), op, *rest]
     elif app in ("wechat", "wxwork", "dingtalk"):
-        restore, pages = False, None
-        if app == "wechat":
-            restore, pages, value, scan_all = parse_wechat(op, rest)
-        elif rest or op not in ("check", "read"):
-            error("Only check and read of the currently open chat are available")
-        node = shutil.which(os.getenv("QQCLI_NODE") or "node")
-        if not node:
+        restore, pages, value, scan_all = parse_wechat(op, rest)
+        if app == "wechat" and restore and op in ("check", "read", "list"):
+            # One in-memory frame lets us hide again before local recognition.
+            from corporate import run
+            result = run(app, op, value, restore)
+            print(json.dumps(result))
+            return 0 if result["ok"] else 4
+        node = shutil.which(os.getenv("QQCLI_NODE") or "node") if app == "wechat" else None
+        if app == "wechat" and not node:
             error("Install Node.js or set QQCLI_NODE")
         if pages is not None:
             from wechat_history import run
-            result = run(node, BASE / "visible.mjs", pages, restore, keyword=value, scan_all=scan_all)
+            result = run(node, BASE / "visible.mjs", pages, restore, keyword=value, scan_all=scan_all, app=app)
             print(json.dumps(result))
             return 0 if result["ok"] else 4
-        if app == "wechat" and op in ("list", "switch", "restore"):
+        if app != "wechat":
+            from corporate import run
+            result = run(app, op, value, restore)
+            print(json.dumps(result))
+            return 0 if result["ok"] else 4
+        if op in ("list", "switch", "restore"):
             from wechat_actions import run
             result = run(node, BASE / "visible.mjs", op, value, restore)
             print(json.dumps(result))
             return 0 if result["ok"] else 4
-        if restore:
-            cmd = [sys.executable, BASE / "wechat_restore.py", node, BASE / "visible.mjs", op]
-        else:
-            cmd = [node, BASE / "visible.mjs", app, op]
+        cmd = [node, BASE / "visible.mjs", app, op]
     else:
         error("Unknown app")
     return subprocess.run(cmd, env=dict(os.environ, PYTHONUTF8="1")).returncode

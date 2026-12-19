@@ -1,5 +1,6 @@
-"""Read or search overlapping views of the current WeChat chat."""
+"""Read or search overlapping views of the current OCR chat."""
 import unicodedata
+from agentmouse_client import MouseError
 from wechat_frames import ChatView, HistoryError, displacement
 from wechat_restore import WeChatWindow
 
@@ -38,6 +39,22 @@ def require_still(before, after):
         raise HistoryError("unexpected_motion")
 
 
+def return_units(view, size, shifts):
+    app = getattr(getattr(view, "window", None), "app", "wechat")
+    if app == "dingtalk":
+        # One notch scrolls 180 physical pixels on the supported layout.
+        return min(view.step, max(1, round(size / 1.5)))
+    if app == "wxwork":
+        # WeCom varies a few pixels between notches and ignores tiny deltas.
+        # Preserve whole notches for full steps, including the last one.
+        nominal = max(shifts)
+        if size >= nominal - 9:
+            return view.step
+        return min(view.step, max(12, round(size * view.step / nominal)))
+    return (360 if size >= 265 else 240 if size >= 170 else
+            120 if size >= 100 else min(115, round(size * 4 / 3)))
+
+
 def restore_position(view, frames, shifts):
     """Measure the return trip, accounting for variable wheel acceleration."""
     offsets = [0]
@@ -51,9 +68,7 @@ def restore_position(view, frames, shifts):
             require_still(frames[0], view.frame())
             return
         # A short final delta can correct a few pixels without a full notch.
-        size = abs(remaining)
-        units = (360 if size >= 265 else 240 if size >= 170 else
-                 120 if size >= 100 else min(115, round(size * 4 / 3)))
+        units = return_units(view, abs(remaining), shifts)
         after = view.wheel(-units if remaining > 0 else units)
         change = displacement(current, after)
         if change * remaining >= 0:
@@ -86,7 +101,7 @@ def collect(view, pages, result, keyword=None, scan_all=False):
             if index:
                 require_still(frames[-1], view.frame())
                 safe_to_return = False
-                next_frame = view.wheel(360)
+                next_frame = view.wheel(getattr(view, "step", 360))
                 delta = displacement(frames[-1], next_frame)
                 if delta < 0:
                     raise HistoryError("unexpected_motion")
@@ -144,9 +159,9 @@ def collect(view, pages, result, keyword=None, scan_all=False):
             result["position_restored"] = False
 
 
-def run(node, script, pages, restore=False, *, keyword=None, scan_all=False):
+def run(node, script, pages, restore=False, *, keyword=None, scan_all=False, app="wechat"):
     source = "search_ocr" if keyword is not None else "history_ocr"
-    result = dict(ok=False, app="wechat", source=source, pages_requested=pages,
+    result = dict(ok=False, app=app, source=source, pages_requested=pages,
                   pages_read=0, initial_count=0, added=[], scroll_pixels=[],
                   position_restored=None, temporarily_restored=False, minimized_after=None)
     window = None
@@ -155,19 +170,19 @@ def run(node, script, pages, restore=False, *, keyword=None, scan_all=False):
             raise ValueError("Use --pages 1-10")
         if keyword is not None and not search_key(keyword):
             raise ValueError("Empty keyword")
-        window = WeChatWindow()
+        window = WeChatWindow(app, include_hidden=True)
         with window.opened(restore):
             collect(ChatView(window, node, script), pages, result, keyword, scan_all)
-    except HistoryError as exc:
+    except (HistoryError, MouseError) as exc:
         result["stop"] = str(exc)
     except Exception as exc:
         result["stop"] = "window_unavailable" if type(exc) is ValueError else "backend_error"
         result["error"] = str(exc) if type(exc) is ValueError else type(exc).__name__
     finally:
         if window is not None:
-            result["temporarily_restored"] = window.temporarily_restored
-            result["minimized_after"] = window.minimized()
-            if result["minimized_after"] != window.was_minimized:
+            result.update(window.report())
+            if (result["minimized_after"] != window.was_minimized or
+                    result["window_after"] != result["window_before"]):
                 result["window_error"] = "window_state_changed"
     result["ok"] = (result["stop"] in ("page_limit", "no_movement", "no_new_text", "match_found")
                     and result["position_restored"] is True and "window_error" not in result)

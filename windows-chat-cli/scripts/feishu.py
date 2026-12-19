@@ -1,5 +1,6 @@
 from probe import *
 import argparse
+import feishu_uia
 def at(n,path):
  for i in path:n=n.accChild(i).QueryInterface(acc.IAccessible)
  return n
@@ -27,8 +28,7 @@ def scroll(n,bottom=False):
  c.cast(ptr,c.POINTER(IA2)).scrollTo(3 if bottom else 2)
  time.sleep(1)
 
-def run():
- h=windows()['Feishu']
+def legacy(h):
  root=obj(h)
  items=entries(root)
  if not items:raise ValueError()
@@ -63,6 +63,19 @@ def run():
  if at(obj(h),body+(1,1,2,1,1)).accName(0)!=title:raise ValueError()
  if args.command=='check':return dict(count=len(items),parts=len(rows),minimized=bool(u.IsIconic(h)))
  return dict(title=title,parts=rows,added=added)
+
+def run():
+ result=feishu_uia.run(a,m,u,args)
+ if result is not None:return result
+ h=windows()['Feishu']
+ pid=c.c_ulong()
+ u.GetWindowThreadProcessId(h,c.byref(pid))
+ before=feishu_uia.state(u,h,pid.value)
+ if before=='hidden':raise feishu_uia.FeishuError('sidebar_unavailable')
+ result=legacy(h)
+ after=feishu_uia.state(u,h,pid.value)
+ if after!=before:raise feishu_uia.FeishuError('window_state_changed')
+ return dict(source='feishu_msaa',window_before=before,window_after=after,temporarily_restored=False,**result)
 if __name__=='__main__':
  p=argparse.ArgumentParser()
  p.add_argument('command',choices=['list','check','read','history','latest'])
@@ -70,5 +83,6 @@ if __name__=='__main__':
  p.add_argument('--pages',type=int,choices=range(1,11),default=1)
  args=p.parse_args()
  try:print(json.dumps(dict(ok=True,**run())))
+ except feishu_uia.FeishuError as e:print(json.dumps(dict(ok=False,error=str(e))));sys.exit(4)
  except Exception as e:print(json.dumps(dict(ok=False,error=type(e).__name__+' - cannot verify active Feishu chat')));sys.exit(4)
 
