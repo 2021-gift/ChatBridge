@@ -1,4 +1,4 @@
 interface:
-  display_name: "ChatBridge 聊天读取"
-  short_description: "核对 QQ、飞书、微信、企业微信和钉钉会话，按授权读取、搜索和翻页"
-  default_prompt: "使用 $windows-chat-cli 核对我指定的会话，整理已加载的通知和截止日期，说明实际读取范围。"
+  display_name: "ChatBridge 多平台聊天读取"
+  short_description: "通过统一的 Windows 接口读取和查询五款聊天软件，核对来源、权限与覆盖范围"
+  default_prompt: "使用 $windows-chat-cli 检查指定平台和会话的可读性。默认只返回数量、来源和覆盖范围，不切换、不保存正文。"

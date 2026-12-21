@@ -8,7 +8,7 @@ OCR = ("wechat", "wxwork", "dingtalk")
 FIELDS = {"qq": "blocks", "feishu": "parts", **{app: "lines" for app in OCR}}
 UNITS = {"qq": "text_blocks", "feishu": "text_parts", **{app: "ocr_lines" for app in OCR}}
 STATES = {"foreground", "background", "minimized", "hidden", "unavailable", "visible"}
-SOURCES = {"qq_msaa", "feishu_uia", "feishu_msaa", "windows_ocr", "agentmouse",
+SOURCES = {"wechat_uia", "qq_msaa", "feishu_uia", "feishu_msaa", "windows_ocr", "agentmouse",
            "visible_ocr", "history_ocr", "search_ocr"}
 STOPS = {"no_movement", "page_limit", "match_found", "no_new_text", "loaded_only"}
 CODES = set("""
@@ -80,6 +80,76 @@ def version():
 VERSION = version()
 
 
+RECORD_SCHEMA = "chatbridge.records.v1"
+
+
+def result_schema(operation):
+    """JSON Schema used by both the CLI and the local MCP server. No I/O."""
+    string, boolean = {"type": "string"}, {"type": "boolean"}
+    nullable = {"type": ["string", "null"]}
+    count = {"type": "integer", "minimum": 0}
+    app = {"enum": [*DESKTOP, *OCR]}
+    backend = {"enum": ["desktop", "official", "uia"]}
+    fields = dict(app=app, backend=backend, target=string, source=string, untrusted={"const": True},
+                  record_id={"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  unit={"enum": ["message", "text_block", "text_part", "ocr_line", "uia_item"]},
+                  identity={"enum": ["provider_id", "ui_row", "snapshot_occurrence"]},
+                  message_id=nullable, message_type=nullable, message_time=nullable,
+                  sender=nullable, sender_id=nullable, text=nullable, observed_at=string,
+                  time_confidence={"enum": ["unknown", "provider", "provider_local", "provider_local_minute", "provider_utc8"]})
+    row = dict(type="object", required=list(fields),
+               properties=dict(fields, ui_row_id=string, preview_verification=string))
+    group = dict(type="object", required=["chat_id", "title"], additionalProperties=False,
+                 properties=dict(chat_id=string, title=nullable))
+    coverage = dict(type="object", required=["complete", "time_range_verified", "scope"],
+                    properties=dict(complete=boolean, time_range_verified=boolean, scope=string,
+                                    scanned=count, unit=string, views=count, stop=string,
+                                    start=string, end=string, missing_text=count, resumable=boolean,
+                                    has_more={"type": ["boolean", "null"]}, more=boolean,
+                                    limit=count, offset=count, next_offset=count, revision=count,
+                                    byte_limit_reached=boolean))
+    required = {
+        "records": ["coverage", "count", "observed_at"],
+        "directory": ["coverage", "count", "observed_at"],
+        "sync": ["coverage", "count", "inserted", "updated", "duplicates", "checkpoint_advanced",
+                 "complete_through", "resume_pending"],
+        "index": ["coverage", "count"],
+        "index-status": ["count", "checkpoints"],
+        "purge-index": ["deleted", "checkpoints_cleared"],
+    }[operation]
+    props = dict(ok=boolean, schema={"const": RECORD_SCHEMA}, app=app, version=string,
+                 operation={"const": operation}, backend=backend, source=string, policy=string,
+                 target_type={"enum": ["chat_id", "exact_header"]}, count_only=boolean,
+                 code=string, error=string, next_action=string, observed_at=string,
+                 coverage=coverage, count=count, returned=count, matched=boolean)
+    if operation in ("records", "index"):
+        props.update(records=dict(type="array", items=row))
+    if operation == "directory":
+        props.update(conversations=dict(type="array", items=group), untrusted={"const": True})
+    if operation == "index-status":
+        props.update(checkpoints=dict(type="array", items=dict(type="object",
+            required=["start", "complete_through", "pending_end"],
+            properties=dict(start=string, complete_through=nullable, pending_end=nullable))))
+    if operation == "sync":
+        props.update(inserted=count, updated=count, duplicates=count, checkpoint_advanced=boolean,
+                     complete_through=nullable, resume_pending=boolean)
+    if operation == "purge-index":
+        props.update(deleted=count, checkpoints_cleared=boolean)
+    success = ["schema", "app", "version", "operation", "backend", "source", "policy",
+               "target_type", "count_only", *required]
+    common = dict(type="object", properties=props, required=["ok"])
+    common["allOf"] = [
+        {"if": {"properties": {"ok": {"const": True}}}, "then": {"required": success},
+         "else": {"required": ["code"]}},
+        {"if": {"properties": {"count_only": {"const": False}, "ok": {"const": True}},
+                "required": ["count_only"]},
+         "then": {"required": (["conversations", "untrusted"] if operation == "directory" else
+                              ["records", "returned"] if operation in ("records", "index") else [])},
+         "else": {"not": {"anyOf": [{"required": [key]} for key in ("records", "conversations")]}}},
+    ]
+    return common
+
+
 def normalize(text):
     return "".join(unicodedata.normalize("NFKC", text).casefold().split())
 
@@ -95,6 +165,9 @@ def text(value):
 def safe_fields(data):
     """Only these diagnostics are safe on failure or when a caller requests counts."""
     out = {}
+    if data.get("preview_verification") in ("preview_exact", "preview_structured",
+                                            "card_identity_only", "system_identity_only", "image_count_verified"):
+        out["preview_verification"] = data["preview_verification"]
     for key in ("window_before", "window_after", "source", "restore_method"):
         valid = (SOURCES if key == "source" else
                  {"win32", "agentmouse_tray", "agentmouse_show"} if key == "restore_method" else STATES)
@@ -316,6 +389,13 @@ def finish(app, op, result, *, expected=None, pages=None, count_only=False, keyw
         out["count_only"] = True
     else:
         out.update(title=title, **{field: values})
+        if app == "qq" and op in ("read", "history") and "row_ids" in data:
+            ids = data["row_ids"]
+            if (not isinstance(ids, list) or len(ids) != len(values)
+                    or any(not isinstance(i, str) or not re.fullmatch(r"[0-9]{10,24}", i) for i in ids)
+                    or len(set(ids)) != len(ids)):
+                return reject()
+            out["row_ids"] = ids
     if expected is not None:
         out["expected_verified"] = True
     if "stop" not in out and "stop" in data and data["stop"] is None:

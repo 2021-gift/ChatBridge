@@ -13,7 +13,7 @@ def main():
         if not isinstance(args, list) or not all(isinstance(s, str) for s in args):
             raise ValueError()
         req = parse(args)
-        if req.app not in DESKTOP:
+        if req.app not in DESKTOP or req.command not in ("status", "list", "read", "history", "latest", "minimize", "switch", "search", "check"):
             raise ValueError()
         envelope = dict(app=req.app, operation=req.command, version=VERSION)
         if req.app == "qq":

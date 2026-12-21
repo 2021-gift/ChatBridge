@@ -140,9 +140,9 @@ def outputs(build, data):
         BIN + "chatbridge-cli.cmd": launcher(build),
         BIN + "chatbridge-mcp.cmd": launcher(build, True),
         BIN + "chatbridge-cli.json": json_bytes(dict(
-            description="ChatBridge Windows QQ、微信、企业微信、飞书、钉钉聊天读取与搜索",
-            example="qq status",
-            limitations="限已登录桌面。切换可能标为已读，--restore 可能显示窗口，无法保证完整历史。")),
+            description="面向 AI Agent 的 Windows 多平台聊天读取、查询与授权同步",
+            example="capabilities",
+            limitations="桌面依赖登录和布局。官方接口另需授权。sync --save 会明文保存记录。")),
         CONFIG: json_bytes({"mcpServers": {"chatbridge": config(folder(build))}}),
         CURRENT: (build + "\n").encode("ascii"),
     }
@@ -184,7 +184,7 @@ def probe(root):
     if not all((dep["windows"], dep["comtypes"] == "bundled", dep["powershell"],
                 dep["node"], dep["agentmouse_file"])):
         raise ValueError("Missing runtime files or Windows PowerShell")
-    invoke(root, ["-c", "import sys;sys.path.insert(0,sys.argv[1]);import comtypes.client",
+    invoke(root, ["-c", "import sys,sqlite3;sys.path.insert(0,sys.argv[1]);import comtypes.client",
                   scripts / "uia-deps"])
     node = root / "runtime/node.exe"
     if subprocess.check_output([node, "--version"], timeout=12).strip() != b"v24.20.0":
@@ -193,9 +193,10 @@ def probe(root):
     tools = b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
     first, second = map(json.loads, invoke(root, [scripts / "mcp_server.py"], init + tools).splitlines())
     if (first["result"]["serverInfo"]["version"] != info["version"] or
-            "chat_read" not in {t["name"] for t in second["result"]["tools"]}):
+            not {"chat_read", "chat_records", "chat_index_status", "chat_sync", "chat_directory", "chat_index"}
+            <= {t["name"] for t in second["result"]["tools"]}):
         raise ValueError("MCP self-check failed")
-    print("版本", info["version"], "· Python、comtypes、Node 和 MCP 自检通过，AgentMouse 文件已找到。")
+    print("版本", info["version"], "· Python、SQLite、comtypes、Node 和 MCP 自检通过，AgentMouse 文件已找到。")
     print("QQ / 飞书的依赖齐全。未读取聊天或检查登录状态。")
     if dep["chinese_ocr"]:
         print("微信 / 企业微信 / 钉钉可用中文 OCR。窗口布局需另行确认。")

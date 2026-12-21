@@ -16,7 +16,8 @@ if __name__ == "__main__" and (Path(__file__).resolve().parents[1] / "SHARED").i
     from shared_entry import launch
     sys.exit(launch())
 
-from bridge_contract import DESKTOP, OCR, VERSION, FIELDS, finish, normalize
+from read_policy import OFFICIAL, OPERATIONS, ReaderError, load_policy, parse_read
+from bridge_contract import DESKTOP, OCR, VERSION, FIELDS, RECORD_SCHEMA, finish, normalize, result_schema
 
 BASE = Path(__file__).resolve().parent
 RUNTIME = BASE.parents[1] / "runtime"
@@ -32,7 +33,17 @@ COMMANDS = {"qq": (*COMMON, "latest", "switch", "minimize"),
             **{app: (*COMMON, "switch", "restore") for app in OCR}}
 HELP = """ChatBridge - one JSON object per operation. Usage:
   chat.py --version | doctor | capabilities [APP]
+  chat.py schema [OPERATION]   JSON schema for reader responses (default: records)
   chat.py --stdin-json    read one UTF-8 argument array, e.g. ["qq","status"]
+  chat.py records APP --expect TITLE [--uia] [--pages N] [--restore] [--query WORD] [--text]
+  chat.py records feishu|dingtalk --chat-id ID --start RFC3339 --end RFC3339 [--pages N] [--query WORD] [--text]
+  chat.py directory feishu|dingtalk [--pages N] [--text]
+  chat.py sync APP TARGET [--pages N] [--restore] [--restart] --save
+  chat.py index APP TARGET [--start RFC3339 --end RFC3339] [--query WORD] [--limit N] [--offset N] [--text]
+  chat.py index-status APP TARGET | purge-index APP TARGET --confirm
+  TARGET: --expect TITLE [--uia] or --chat-id ID (time range required for official sync).
+  Records, directory and index default to counts. Only sync --save stores plaintext locally.
+  --uia is an explicit WeChat current-chat read. --pages on desktop requests scrolling.
   chat.py APP status   (no reveal, click, scroll, screenshot or body output)
   chat.py qq|feishu check|list
   chat.py qq|feishu read [TITLE] | switch TITLE
@@ -58,7 +69,7 @@ Options:
   OCR pages include the starting view (default 3). Search stops on first
   matching view unless --all. Check position_restored and window_after.
   --restore may briefly show the window. Standalone restore leaves it visible.
-  No complete-history or time-range guarantee. No sending or login.
+  Desktop views do not prove complete history or time ranges. No sending or login.
   Exit 0: success. Exit 2: usage or missing dependency. Exit 4: failed operation."""
 
 
@@ -94,6 +105,11 @@ def argument(value):
 
 
 def parse(args):
+    if args[:1] and args[0] in OPERATIONS:
+        try:
+            return parse_read(args)
+        except (ValueError, TypeError, IndexError, OverflowError):
+            raise Usage("Invalid reader options. Use --help") from None
     if len(args) < 2:
         raise Usage("Use --help")
     app, op, *rest = args
@@ -147,7 +163,15 @@ def capabilities(app=None):
     clients = {}
     for key in ([app] if app else COMMANDS):
         desktop = key in DESKTOP
-        clients[key] = dict(commands=COMMANDS[key], search="loaded" if desktop else "ocr_views",
+        backends = ["desktop"] + (["uia"] if key == "wechat" else []) + (["official"] if key in OFFICIAL else [])
+        clients[key] = dict(record_backends=backends, official_user_cli=OFFICIAL.get(key),
+                            reader_units=(["text_block"] if key == "qq" else
+                                          ["text_part", "message"] if key == "feishu" else
+                                          ["ocr_line", "uia_item"] if key == "wechat" else
+                                          ["ocr_line", "message"] if key == "dingtalk" else ["ocr_line"]),
+                            official_time_alignment=({"dingtalk": "second", "feishu": "minute"}.get(key)),
+                            time_range_backend="official" if key in OFFICIAL else None,
+                            commands=COMMANDS[key], search="loaded" if desktop else "ocr_views",
                             page_unit="additional_batches" if desktop else "views_including_first",
                             default_pages=1 if desktop else 3, max_pages=10,
                             tray="loaded_only" if desktop else "explicit_temporary_restore",
@@ -160,6 +184,14 @@ def capabilities(app=None):
                             may_mark_read=["switch"] + (["read_with_title", "history_with_title"] if desktop else []),
                             on_current_virtual_desktop_for_switch=key == "dingtalk")
     return dict(ok=True, version=VERSION, apps=clients, sends_messages=False,
+                reader=dict(schema=RECORD_SCHEMA, operations=OPERATIONS, default_output="counts",
+                            schema_command="schema", official_page_size=50, default_official_pages=1,
+                            desktop_scroll_requires_pages=True, query_filter="normalized_substring",
+                            text_requires_opt_in=True, explicit_backend=True, auto_fallback=False,
+                            index_plaintext=True, index_scoped_by=["agent", "app", "backend", "target"],
+                            index_page_limit=500, index_page_bytes=4 * 1024 * 1024,
+                            stores_only_on_explicit_sync=True, official_interval="[start,end)",
+                            complete_history=False, policy_env="CHATBRIDGE_POLICY"),
                 expect=["check", "read", "history", "search", "latest"],
                 count_only=["list", "read", "search", "history"],
                 complete_history=False, time_range_verified=False)
@@ -203,7 +235,14 @@ def doctor():
                 info["chinese_ocr"] = proc.stdout.strip() == b"yes"
         except (OSError, subprocess.TimeoutExpired):
             pass
-    return dict(ok=True, version=VERSION, dependencies=info,
+    from official_reader import executable, OFFICIAL
+    info["official_cli"] = {name: bool(executable(app)) for app, name in OFFICIAL.items()}
+    info["sqlite"] = importlib.util.find_spec("sqlite3") is not None
+    try:
+        policy = "restricted" if load_policy().restricted else "local"
+    except ReaderError:
+        policy = "invalid"
+    return dict(ok=True, version=VERSION, dependencies=info, policy=policy,
                 clients_checked=False, scope="dependencies_only", **runtime_info())
 
 
@@ -292,14 +331,38 @@ def execute(args, desktop):
         return dict(ok=True, version=VERSION, **runtime_info()), 0
     if args == ["doctor"]:
         return doctor(), 0
+    if args[:1] == ["schema"]:
+        operation = args[1] if len(args) == 2 else "records"
+        if len(args) > 2 or operation not in OPERATIONS:
+            raise Usage("Unknown reader operation")
+        return dict(ok=True, version=VERSION, operation=operation, schema=RECORD_SCHEMA,
+                    outputSchema=result_schema(operation)), 0
     if args[:1] == ["capabilities"] and len(args) < 3:
         return capabilities(*args[1:]), 0
+    req = parse(args)
+    try:
+        policy = load_policy()
+        if req.command in OPERATIONS:
+            from reader import read
+            return read(req, policy, lambda values: _legacy(values, desktop))
+        policy.legacy(req)
+    except ReaderError as exc:
+        from reader import envelope, failed
+        return failed(str(exc), envelope(req, "invalid") if req.command in OPERATIONS else None)
+    # A restricted WeChat reader must never forward pixels to a configured DSH server.
+    if (policy.restricted and req.app == "wechat" and req.command in ("check", "read", "history", "search")
+            and not req.local_ocr):
+        args = [*args, "--local-ocr"]
+    return _legacy(args, desktop)
+
+
+def _legacy(args, desktop):
     req = parse(args)
     op = req.command
     if op == "check" and req.expect:
         # Use the same guarded and redacted read path for every adapter.
         # This is a single dispatch and cannot initiate a switch.
-        data, status = execute([req.app, "read", *args[2:], "--count-only"], desktop)
+        data, status = _legacy([req.app, "read", *args[2:], "--count-only"], desktop)
         data["operation"] = op
         if data.get("ok") is True:
             data.update(body_checked=True, text_count=data["count"])
@@ -336,7 +399,7 @@ def stdin_args(stream):
         if not raw or len(raw) > 16384:
             raise ValueError()
         args = json.loads(raw.decode("utf-8-sig"))
-        if (not isinstance(args, list) or not 1 <= len(args) <= 16
+        if (not isinstance(args, list) or not 1 <= len(args) <= 32
                 or any(unsafe_string(value) or value == "--stdin-json" for value in args)):
             raise ValueError()
         return args

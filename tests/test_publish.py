@@ -76,12 +76,47 @@ class PublishTests(unittest.TestCase):
             self.assertGreater(len(examples), 6)
             for example in examples:
                 args = shlex.split(example)
-                if args[0] in ("--version", "doctor", "capabilities"):
+                if args[0] == "doctor":
+                    self.assertEqual(args, ["doctor"])
+                    continue
+                if args[0] in ("--version", "capabilities", "schema"):
+                    self.assertTrue(chat.execute(args, None)[0]["ok"])
                     continue
                 req = chat.parse(args)
-                self.assertIn(req.command, chat.COMMANDS[req.app])
+                if req.command in chat.OPERATIONS:
+                    self.assertIn(req.app, chat.COMMANDS)
+                else:
+                    self.assertIn(req.command, chat.COMMANDS[req.app])
             for block in re.findall(r"~~~json\n(.*?)\n~~~", doc, re.S):
                 self.assertIsInstance(json.loads(block), dict)
+
+    def test_documented_host_policy_and_mcp_example(self):
+        import json
+        import os
+        import re
+        import shlex
+        sys.path.insert(0, str(package.ROOT / package.PREFIX / "scripts"))
+        import chat
+        doc = (package.ROOT / "README.md").read_text("utf-8")
+        examples = [json.loads(v) for v in re.findall(r"~~~json\n(.*?)\n~~~", doc, re.S)]
+        policy, = [v for v in examples if "agent" in v]
+        config, = [v["mcpServers"]["chatbridge"] for v in examples if "mcpServers" in v]
+        self.assertIn("CHATBRIDGE_POLICY", config["env"])
+        self.assertTrue(config["args"][-1].endswith("mcp_server.py"))
+        for example in re.findall(r"^\.\\ChatBridge\.cmd (.+)$", doc, re.M):
+            args = shlex.split(example)
+            if args[0] not in ("--version", "doctor", "capabilities"):
+                chat.parse(args)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "example.json"
+            path.write_text(json.dumps(policy), encoding="utf-8")
+            with patch.dict(os.environ, CHATBRIDGE_POLICY=str(path)):
+                loaded = chat.load_policy()
+                self.assertTrue(loaded.restricted)
+                target = ["records", "qq", "--expect", "示例项目组"]
+                loaded.reader(chat.parse([*target, "--query", "版本"]))
+                with self.assertRaises(chat.ReaderError):
+                    loaded.reader(chat.parse([*target, "--text"]))
 
     def test_failed_preflight_never_commits(self):
         with patch.object(sys, "argv", ["publish.py", "99999.0.1", "Demo"]), \

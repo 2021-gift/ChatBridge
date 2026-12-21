@@ -15,6 +15,7 @@ from shared_entry import BUILD, HOME, resolve_entry
 
 FILES = ("SKILL.md", "install.py", "agents/openai.yaml", "VERSION") + tuple(
     "scripts/" + name for name in (
+        "reader.py", "read_policy.py", "official_reader.py", "history_index.py", "wechat_uia.py",
         "chat.py", "mcp_server.py", "shared_entry.py", "bridge_contract.py", "probe.py", "qq_session.py",
         "qqwin.py", "accessibility.py", "feishu.py", "feishu_uia.py", "wechat_restore.py",
         "wechat_history.py", "wechat_frames.py", "wechat_actions.py", "corporate.py",
@@ -27,6 +28,11 @@ def sources(root=ROOT):
     data = {}
     for name in FILES:
         path = root / name
+        if (root != ROOT and not path.exists()
+                and name in {"scripts/reader.py", "scripts/read_policy.py", "scripts/official_reader.py",
+                             "scripts/history_index.py", "scripts/wechat_uia.py"}
+                and (root / "VERSION").read_text("ascii").strip() in {"0.3.1", "0.4.0", "0.4.1", "0.4.2"}):
+            continue
         # Builds before 0.4.0 did not ship an MCP server. Keep their digest verifiable.
         if (name == "scripts/mcp_server.py" and root != ROOT and not path.exists()
                 and (root / "VERSION").read_text("ascii").strip() == "0.3.1"):

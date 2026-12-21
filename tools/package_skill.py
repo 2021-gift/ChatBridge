@@ -17,6 +17,7 @@ PREFIX = "windows-chat-cli/"
 DEPS = PREFIX + "scripts/uia-deps/"
 SOURCES = ("SKILL.md", "agents/openai.yaml", "install.py", "VERSION") + tuple(
     "scripts/" + name for name in (
+        "reader.py", "read_policy.py", "official_reader.py", "history_index.py", "wechat_uia.py",
         "mcp_server.py", "shared_entry.py", "bridge_contract.py", "qq_session.py", "accessibility.py",
         "chat.py", "qqwin.py", "feishu.py", "feishu_uia.py", "probe.py", "visible.mjs",
         "wechat_restore.py", "wechat_history.py", "wechat_frames.py",

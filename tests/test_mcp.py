@@ -27,9 +27,32 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         self.assertEqual(rows[0]["error"]["code"], -32002)
         self.assertEqual(rows[1]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(rows[2]["result"]["tools"]), 12)
+        self.assertEqual(len(rows[2]["result"]["tools"]), 17)
         self.assertFalse(json.loads(rows[3]["result"]["content"][0]["text"])["sends_messages"])
+        self.assertEqual(rows[3]["result"]["structuredContent"],
+                         json.loads(rows[3]["result"]["content"][0]["text"]))
         self.assertEqual(rows[4]["result"], {})
+
+    def test_every_tool_has_structured_output(self):
+        listed, = self.stream(self.msg("initialize"), self.msg("tools/list"))[1:]
+        tools = listed["result"]["tools"]
+        self.assertEqual(len(tools), 17)
+        self.assertTrue(all("inputSchema" in item and "outputSchema" in item for item in tools))
+        with patch.object(m, "arguments", return_value=[]), patch.object(
+                m.chat, "execute", return_value=(dict(ok=True, count=3), 0)):
+            for tool in tools:
+                name = tool["name"]
+                row = m.respond(self.msg("tools/call", dict(name=name, arguments={})), True)["result"]
+                self.assertEqual(row["structuredContent"], dict(ok=True, count=3))
+                self.assertEqual(json.loads(row["content"][0]["text"]), row["structuredContent"])
+
+    def test_reject_duplicate_keys_before_dispatch(self):
+        line = (b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"chat_records",'
+                b'"arguments":{"app":"qq","expect":"demo","count_only":true,"count_only":false}}}')
+        with patch.object(m.chat, "execute") as execute:
+            rows = self.stream(self.msg("initialize"), line)
+            self.assertEqual(rows[1]["error"]["code"], -32700)
+            execute.assert_not_called()
 
     def test_malformed_and_oversize(self):
         rows = self.stream(b"{", b"x" * (m.LIMIT + 8), [], self.msg("ping"))

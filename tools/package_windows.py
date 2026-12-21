@@ -86,6 +86,12 @@ def build(folder, cache):
                                + "\ncomtypes 1.5.0  " + pkg.DIGEST + "  " + pkg.WHEEL + "\n").encode()
     for mode in ("Install", "Doctor", "Update", "Uninstall", "Enable-OCR"):
         files[mode + ".cmd"] = cmd(mode.lower())
+    for label, script in (("ChatBridge", "chat"), ("ChatBridge-MCP", "mcp_server")):
+        files[label + ".cmd"] = (r"""@echo off
+setlocal DisableDelayedExpansion
+"%~dp0runtime\python\python.exe" -B -X utf8 "%~dp0windows-chat-cli\scripts\SCRIPT.py" %*
+exit /b %errorlevel%
+""".replace("SCRIPT", script).replace("\n", "\r\n")).encode("ascii")
     if len(set(f.casefold() for f in files)) != len(files):
         raise ValueError("Duplicate path")
     files["manifest.json"] = json.dumps({k: sha256(v).hexdigest() for k, v in files.items()},

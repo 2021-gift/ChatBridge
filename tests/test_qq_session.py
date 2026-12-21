@@ -43,11 +43,17 @@ class View:
     def anchor(self):
         return self.key
 
+    def selected_name(self):
+        return self.active
+
     def selected(self, name):
         return self.active == name
 
     def preview_matches(self, name, data):
         return data[-1][0].startswith(name)
+
+    def empty_aio(self):
+        return False
 
     def empty(self):
         return self.is_empty
@@ -100,6 +106,118 @@ class TransactionTests(unittest.TestCase):
         self.assertIs(data["ok"], False)
         self.assertEqual(data["code"], code)
         self.assertFalse({"blocks", "title", "items", "current"} & data.keys())
+
+    def test_delayed_minimized_switch_and_header_blink(self):
+        v = self.v
+        def settle():
+            if v.now >= 9:
+                v.load_b()
+                if 10 <= v.now < 11:
+                    v.active = None
+        v.after = settle
+        self.assertTrue(v.run("switch", "B")["ok"])
+        self.assertEqual(len(v.clicks), 1)
+        self.assertFalse(v.reads)
+
+    def test_midnight_and_capped_preview(self):
+        from qq_session import extended_preview, stale_sidebar_time
+        from datetime import datetime
+        now = datetime(2026, 12, 20, 0, 5)
+        self.assertTrue(stale_sidebar_time(["21:00"], now))
+        self.assertFalse(stale_sidebar_time(["00:01", "昨天21:00", "25:00"], now))
+        text = "一二三四五六七八九十" * 12
+        def match(s=text, who="甲", stamp="星期五 13:00", stale=True):
+            return extended_preview(["甲：", s], [text, "后续"], who, "昨天13:00", stamp, stale, now)
+        long_text = "".join(chr(0x4e00+i) for i in range(120))
+        for day, expected in (("星期五", True), ("星期六", False)):
+            self.assertEqual(extended_preview(["甲：", long_text], [long_text+"后续"], "甲",
+                                              day, "星期五 13:00", False, now), expected)
+        self.assertTrue(match())
+        self.assertFalse(match(text[:-1]))
+        self.assertFalse(match(text[:-1]+"误"))
+        self.assertFalse(match(who="乙"))
+        self.assertFalse(match(stamp="星期五 13:01"))
+        self.assertFalse(match(stamp="星期四 13:00"))
+        self.assertFalse(match(stale=False))
+        self.assertTrue(extended_preview(["甲：", text], [text], "甲", "13:00", "昨天13:00", True, now))
+
+    def test_empty_aio_reselection(self):
+        for initial in (True, False):
+            v = View()
+            def blank():
+                v.active = v.key = None
+            if initial:
+                blank()
+            v.empty_aio = lambda: not v.active
+            v.invoke = lambda: blank() if v.active else v.load_b()
+            self.assertTrue(v.run("switch", "B")["ok"])
+            self.assertEqual(len(v.clicks), 1 if initial else 2)
+            self.assertFalse(v.reads)
+
+    def test_empty_aio_bounded_and_guarded(self):
+        for case in ("stuck", "focus", "rows", "unknown", "delayed", "selected"):
+            v = View()
+            v.empty_aio = lambda: case != "unknown"
+            def settle():
+                v.active = v.key = None
+                if v.now >= 5:
+                    if case == "focus":
+                        v.foreground = 2
+                    if case == "rows":
+                        v.rows[3] = "C"
+                    if case == "delayed":
+                        v.load_b()
+                    if case == "selected":
+                        v.selected_name = lambda: "C"
+            v.after = settle
+            self.assertEqual(v.run("switch", "B")["ok"], case == "delayed")
+            self.assertEqual(len(v.clicks), 2 if case == "stuck" else 1)
+            self.assertFalse(v.reads)
+
+    def test_placeholder_never_authorizes_read(self):
+        v = self.v
+        v.active = v.key = None
+        v.empty_aio = lambda: True
+        self.refused(v.run("read", "B"), "title_unavailable")
+        self.refused(v.run("read", expected="B"), "title_unavailable")
+        self.assertFalse(v.reads or v.clicks)
+
+    def test_missing_title_recovery(self):
+        for target in ("A", "B"):
+            v = View()
+            v.active = None
+            v.selected_name = lambda: "A"
+            v.invoke = v.load_b if target == "B" else lambda: setattr(v, "active", "A")
+            self.assertTrue(v.run("switch", target)["ok"])
+            self.assertEqual(len(v.clicks), 1)
+            self.assertFalse(v.reads)
+
+    def test_missing_title_must_not_authorize_read_or_moving_selection(self):
+        v = self.v
+        v.active = None
+        v.selected_name = Mock(side_effect=["A", "B"])
+        self.refused(v.run("read", "B"), "title_unavailable")
+        self.refused(v.run("switch", "B"), "sidebar_moved")
+        self.assertFalse(v.reads or v.clicks)
+
+    def test_retry_preview_must_revalidate_both_samples(self):
+        for final in (True, False):
+            v = View()
+            v.preview_matches = Mock(side_effect=[False, final])
+            result = v.run("read", expected="A")
+            self.assertEqual(len(v.reads), 4)
+            self.assertFalse(v.clicks)
+            if final:
+                self.assertTrue(result["ok"])
+            else:
+                self.refused(result, "content_unconfirmed")
+
+    def test_retry_stops_if_chat_changes(self):
+        v = self.v
+        v.preview_matches = Mock(return_value=False)
+        v.after = lambda: v.load_b() if v.now > 4 else None
+        self.refused(v.run("read", expected="A"), "chat_changed")
+        self.assertEqual(len(v.reads), 2)
 
     def test_hidden_read_does_not_click_or_restore(self):
         v = self.v

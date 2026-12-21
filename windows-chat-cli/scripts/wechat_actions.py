@@ -58,6 +58,10 @@ def select_row(rows, target):
         raise MouseError("title_not_visible")
     if len(hits) != 1:
         raise MouseError("ambiguous_title")
+    # Under a host policy a title grant is literal. Do not equate whitespace,
+    # full-width glyphs or other NFKC variants with a different licensed target.
+    if "CHATBRIDGE_POLICY" in os.environ and hits[0]["name"] != target:
+        raise MouseError("title_not_visible")
     return hits[0]
 
 

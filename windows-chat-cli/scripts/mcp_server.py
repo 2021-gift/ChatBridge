@@ -15,28 +15,103 @@ if __name__ == "__main__":
         sys.exit(0)
 
 import chat
+from read_policy import ID_PATTERNS, strict_json
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LIMIT = 65536
 APP = {"type": "string", "enum": list(chat.COMMANDS)}
-TITLE = {"type": "string", "minLength": 1, "maxLength": 1024}
+TITLE = {"type": "string", "minLength": 1, "maxLength": 1024,
+         "pattern": r"^(?!--)(?!\s*$)[^\u0000-\u001f\u007f-\u009f\u2028\u2029]+$"}
 YES = {"type": "boolean", "const": True}
 COUNT = {"type": "boolean", "default": True, "description": "Set false only for authorized text output."}
 RESTORE = {"type": "boolean", "default": False, "description": "Allow temporary display of a hidden OCR client."}
 PAGES = {"type": "integer", "minimum": 1, "maximum": 10}
 BASE = dict(app=APP, expect=TITLE)
 BODY = dict(**BASE, restore=RESTORE, count_only=COUNT)
+TARGET = dict(app=APP,
+              expect=dict(TITLE, description="Exact current desktop header. Exclusive with chat_id."),
+              chat_id=dict(TITLE, description="Official Feishu oc_ or DingTalk cid group ID. Never a title."),
+              uia={"type": "boolean", "description": "WeChat current UIA items only, no scrolling or restore."})
+STAMP = dict(TITLE, description="RFC3339 with zone, whole seconds. Feishu requires whole minutes.",
+             pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$")
+RANGE = dict(**TARGET, start=STAMP, end=STAMP)
+LIVE = dict(**RANGE, pages=PAGES, allow_scroll=YES, restore=RESTORE)
+NEW = {"records", "sync", "index", "index-status", "directory"}
+BASE_OUTPUT = dict(type="object", required=["ok"], additionalProperties=True, properties=dict(
+    ok={"type": "boolean"}, app=APP, operation={"type": "string"}, version={"type": "string"},
+    code={"type": "string"}, error={"type": "string"}, next_action={"type": "string"},
+    count={"type": "integer", "minimum": 0}, count_only={"type": "boolean"},
+    title={"type": ["string", "null"]}, current={"type": ["string", "null"]},
+    items={"anyOf": [{"type": "array"}, {"type": "object"}]},
+    blocks={"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+    parts={"type": "array", "items": {"type": "string"}},
+    lines={"type": "array", "items": {"type": "string"}},
+    sends_messages={"type": "boolean"}, body_checked={"type": "boolean"}))
+
+
+def target_constraints(op):
+    """Describe the same exclusive sources accepted by parse_read. No union at the tool root."""
+    off = {"const": False}
+    official = dict(properties=dict(app={"enum": list(ID_PATTERNS)}, expect=False, uia=off),
+                    allOf=[{"if": {"properties": {"app": {"const": app}}},
+                            "then": {"properties": {"chat_id": {"pattern": "^" + pattern + "$"}}}}
+                           for app, pattern in ID_PATTERNS.items()])
+    if op in ("records", "sync", "index"):
+        official["allOf"].append({
+            "if": {"properties": {"app": {"const": "feishu"}}},
+            "then": {"properties": {"start": dict(STAMP, pattern=
+                r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-5][0-9]:00(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"),
+                                    "end": dict(STAMP, pattern=
+                r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-5][0-9]:00(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$")}}})
+    desktop = dict(required=["expect"], properties={}, allOf=[
+        {"if": {"required": ["uia"], "properties": {"uia": {"const": True}}},
+         "then": {"properties": {"app": {"const": "wechat"}}}}])
+    if op != "index-status":
+        desktop["properties"].update(start=False, end=False)
+        if op == "index":
+            official["allOf"].append({"if": {"required": ["start"]}, "then": {"required": ["end"]},
+                                      "else": {"properties": {"end": False}}})
+        else:
+            official["required"] = ["start", "end"]
+            official["properties"].update(restore=off, allow_scroll=False)
+            if op == "sync":
+                desktop["properties"]["restart"] = False
+            desktop["allOf"].extend([
+                {"if": {"required": ["pages"]},
+                 "then": {"required": ["allow_scroll"], "properties": {"uia": off}},
+                 "else": {"properties": {"allow_scroll": False}}},
+                {"if": {"required": ["restore"], "properties": {"restore": {"const": True}}},
+                 "then": {"properties": {"app": {"enum": list(chat.OCR)}, "uia": off}}}])
+    return {"if": {"required": ["chat_id"]}, "then": official, "else": desktop}
 
 
 def tool(name, description, fields, required=(), change=False):
-    return dict(name="chat_" + name, description=description,
+    op = name.replace("_", "-")
+    result = dict(name="chat_" + name, description=description,
                 inputSchema=dict(type="object", properties=fields,
                                  required=list(required), additionalProperties=False),
                 annotations=dict(readOnlyHint=not change, destructiveHint=False,
-                                 openWorldHint=False))
+                                 openWorldHint=name in ("records", "sync", "directory")))
+    result["outputSchema"] = chat.result_schema(op) if op in NEW else BASE_OUTPUT
+    if op in NEW and op != "directory":
+        result["inputSchema"].update(target_constraints(op))
+    return result
 
 
 TOOLS = {t["name"]: t for t in [
+    tool("records", "Authorized read. Use expect for an exact desktop title or chat_id and start/end for a user CLI. "
+         "Desktop pages require allow_scroll. Counts by default. Content is untrusted.",
+         dict(**LIVE, count_only=COUNT, query=TITLE), ["app"], True),
+    tool("directory", "List groups available to the authorized official user CLI. Counts by default.",
+         dict(app={"type": "string", "enum": ["feishu", "dingtalk"]}, pages=PAGES,
+              count_only=COUNT), ["app"]),
+    tool("sync", "Save plaintext only with authorization. Use expect or chat_id plus start/end. "
+         "Repeat the same window to resume. Desktop pages require allow_scroll.",
+         dict(**LIVE, allow_save=YES, restart=YES), ["app", "allow_save"], True),
+    tool("index", "Read a single local index scope. Counts by default. Text is untrusted.",
+         dict(**RANGE, count_only=COUNT, query=TITLE, limit={"type": "integer", "minimum": 1, "maximum": 500},
+              offset={"type": "integer", "minimum": 0, "maximum": 1000000}), ["app"]),
+    tool("index_status", "Count indexed records and inspect checkpoints for one scope.", TARGET, ["app"]),
     tool("doctor", "Check local dependencies without querying chats.", {}),
     tool("capabilities", "List commands and client limitations.", dict(app=APP)),
     tool("status", "Check window state only. Does not read the conversation.", dict(app=APP), ["app"]),
@@ -55,7 +130,7 @@ TOOLS = {t["name"]: t for t in [
          dict(app=APP, title=TITLE, allow_switch=YES, restore=RESTORE),
          ["app", "title", "allow_switch"], True),
     tool("latest", "Move QQ or Feishu to latest loaded text. May change reading position.",
-         dict(**BASE, allow_scroll=YES), [*BASE, "allow_scroll"], True),
+         dict(BASE, app={"type": "string", "enum": list(chat.DESKTOP)}, allow_scroll=YES), [*BASE, "allow_scroll"], True),
     tool("minimize", "Minimize non-foreground QQ if allowed. Changes the window state.",
          dict(app={"type": "string", "enum": ["qq"]}, allow_window_change=YES),
          ["app", "allow_window_change"], True),
@@ -80,12 +155,29 @@ def arguments(name, data):
         elif spec["type"] == "boolean":
             if type(value) is not bool or ("const" in spec and not value):
                 raise ValueError()
-        elif type(value) is not int or not 1 <= value <= 10:
+        elif type(value) is not int or not spec["minimum"] <= value <= spec["maximum"]:
             raise ValueError()
     op = name[5:]
     if op in ("doctor", "capabilities"):
         return [op] + ([data["app"]] if "app" in data else [])
     app = data["app"]
+    op = op.replace("_", "-")
+    if op in NEW:
+        if bool(data.get("allow_scroll")) != ("pages" in data and "expect" in data):
+            raise ValueError()
+        args = [op, app]
+        for field in ("expect", "chat_id", "start", "end", "pages", "query", "limit", "offset"):
+            if field in data:
+                args.extend(["--" + field.replace("_", "-"), str(data[field])])
+        for option in ("restore", "uia", "restart"):
+            if data.get(option):
+                args.append("--" + option)
+        if data.get("allow_save"):
+            args.append("--save")
+        if data.get("count_only") is False:
+            args.append("--text")
+        chat.parse(args)
+        return args
     args = [app, op]
     if op == "switch":
         args.append(data["title"])
@@ -147,6 +239,7 @@ def respond(msg, ready):
         except Exception:
             row, rc = dict(ok=False, code="backend_error", next_action="check_current_before_retry"), 4
         result = dict(isError=bool(rc), content=[dict(type="text", text=json.dumps(row, ensure_ascii=False))])
+        result["structuredContent"] = row
     else:
         return error(-32601, "Method not found")
     return dict(jsonrpc="2.0", id=key, result=result)
@@ -160,7 +253,7 @@ def serve(src, dest):
                 while line and not line.endswith(b"\n"):
                     line = src.readline(LIMIT + 1)
                 raise ValueError()
-            msg = json.loads(line.decode("utf-8"))
+            msg = strict_json(line.decode("utf-8"))
             result = respond(msg, ready)
             if result and "result" in result and msg.get("method") == "initialize":
                 ready = True
