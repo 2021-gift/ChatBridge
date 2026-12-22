@@ -9,7 +9,7 @@ import tempfile
 from package_skill import PREFIX, ROOT, SOURCES, version
 
 REPO = "2021-gift/ChatBridge"
-APPROVED = {PREFIX + f for f in SOURCES if f != "VERSION"} | {
+APPROVED = {f if f == "LICENSE" else PREFIX + f for f in SOURCES if f != "VERSION"} | {
     "README.md", "CHANGELOG.md", "VERSION", "requirements.txt", ".gitignore",
     "tools/package_skill.py", "tools/publish.py", ".github/workflows/release.yml",
     "tests/test_cli.py", "tests/test_wechat_actions.py", "tests/test_wechat_history.py",

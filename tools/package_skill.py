@@ -15,7 +15,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "windows-chat-cli/"
 DEPS = PREFIX + "scripts/uia-deps/"
-SOURCES = ("SKILL.md", "agents/openai.yaml", "install.py", "VERSION") + tuple(
+SOURCES = ("LICENSE", "SKILL.md", "agents/openai.yaml", "install.py", "VERSION") + tuple(
     "scripts/" + name for name in (
         "reader.py", "read_policy.py", "official_reader.py", "history_index.py", "wechat_uia.py",
         "mcp_server.py", "shared_entry.py", "bridge_contract.py", "qq_session.py", "accessibility.py",
@@ -55,8 +55,8 @@ def dependencies(raw):
 def skill_files(root, committed=False):
     files = {}
     for source in SOURCES:
-        name = PREFIX + source
-        source_name = "VERSION" if source == "VERSION" else name
+        name = source if source == "LICENSE" else PREFIX + source
+        source_name = source if source in ("LICENSE", "VERSION") else name
         path = root / source_name
         if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
             raise ValueError(f"Unexpected source location: {name}")
@@ -97,7 +97,8 @@ def verify(raw, files):
         if subprocess.run(cmd, capture_output=True).returncode != 2:
             raise ValueError("Duplicate install should be rejected")
         for name, expected in files.items():
-            if (dest / name).read_bytes() != expected:
+            installed = dest / (PREFIX + name if name == "LICENSE" else name)
+            if installed.read_bytes() != expected:
                 raise ValueError(f"Installation differs at {name}")
         entry = dest / PREFIX / "scripts/chat.py"
         help_text = subprocess.check_output([*python, entry, "--help"])

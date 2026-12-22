@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from shared_entry import BUILD, HOME, resolve_entry
 
-FILES = ("SKILL.md", "install.py", "agents/openai.yaml", "VERSION") + tuple(
+FILES = ("LICENSE", "SKILL.md", "install.py", "agents/openai.yaml", "VERSION") + tuple(
     "scripts/" + name for name in (
         "reader.py", "read_policy.py", "official_reader.py", "history_index.py", "wechat_uia.py",
         "chat.py", "mcp_server.py", "shared_entry.py", "bridge_contract.py", "probe.py", "qq_session.py",
@@ -27,7 +27,7 @@ FILES = ("SKILL.md", "install.py", "agents/openai.yaml", "VERSION") + tuple(
 def sources(root=ROOT):
     data = {}
     for name in FILES:
-        path = root / name
+        path = root.parent / name if name == "LICENSE" and root == ROOT else root / name
         if (root != ROOT and not path.exists()
                 and name in {"scripts/reader.py", "scripts/read_policy.py", "scripts/official_reader.py",
                              "scripts/history_index.py", "scripts/wechat_uia.py"}

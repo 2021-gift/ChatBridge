@@ -58,7 +58,10 @@ class PublishTests(unittest.TestCase):
         raw = package.archive(files)
         self.assertEqual(raw, package.archive(dict(reversed(list(files.items())))))
         with ZipFile(BytesIO(raw)) as bundle:
-            self.assertEqual(set(bundle.namelist()), {package.PREFIX + f for f in package.SOURCES})
+            self.assertEqual(set(bundle.namelist()), {
+                f if f == "LICENSE" else package.PREFIX + f for f in package.SOURCES})
+            self.assertEqual(bundle.read("LICENSE"),
+                             (package.ROOT / "LICENSE").read_bytes().replace(b"\r\n", b"\n"))
             self.assertTrue(all(not p.endswith((".zip", ".exe", ".log", ".png")) for p in bundle.namelist()))
             self.assertTrue(set(bundle.namelist()) <= publish.APPROVED | {package.PREFIX + "VERSION"})
             self.assertEqual(bundle.read(package.PREFIX + "VERSION").decode("utf8").strip(),

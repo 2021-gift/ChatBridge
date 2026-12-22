@@ -97,6 +97,11 @@ def smoke(zip_path):
         with ZipFile(zip_path) as z:
             check(not z.testzip(), "CRC")
             z.extractall(src)
+        license_path = src / "LICENSE"
+        check(license_path.is_file() and "MIT License" in license_path.read_text("utf8"),
+              "missing project license")
+        check((src / "windows-chat-cli/LICENSE").read_bytes() == license_path.read_bytes(),
+              "skill license differs")
         for host in (".codex", ".workbuddy"):
             (user / host / "skills").mkdir(parents=True)
         win = Path(os.environ["SystemRoot"])

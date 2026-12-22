@@ -64,6 +64,7 @@ def build(folder, cache):
     if any(files.get(k) != v for k, v in sources.items()) or any(
             k not in sources and not k.startswith(pkg.DEPS) for k in files):
         raise ValueError("Rebuild windows-chat-cli.zip from this checkout first")
+    files["windows-chat-cli/LICENSE"] = files["LICENSE"]
     with ZipFile(BytesIO(pinned("python-3.13.13-embed-amd64.zip", cache))) as z:
         for name in z.namelist():
             if "/" in name or "\\" in name:
@@ -76,7 +77,7 @@ def build(folder, cache):
         for info in z.infolist():
             if not info.is_dir():
                 files["runtime/mouse/" + info.filename] = z.read(info)
-    for name in ("runtime/python/LICENSE.txt", "runtime/python/python.exe", "runtime/mouse/LICENSE",
+    for name in ("LICENSE", "runtime/python/LICENSE.txt", "runtime/python/python.exe", "runtime/mouse/LICENSE",
                  "runtime/mouse/mcp-server.mjs", "runtime/mouse/THIRD_PARTY_NOTICES.md"):
         if not files.get(name):
             raise ValueError(f"Missing component: {name}")

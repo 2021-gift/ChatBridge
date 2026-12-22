@@ -6,7 +6,9 @@ ChatBridge 把 QQ、微信、企业微信、飞书和钉钉的读取能力提供
 
 [Windows x64 一体版](https://github.com/2021-gift/ChatBridge/releases/latest/download/ChatBridge-windows-x64.zip) · [轻量 Skill 包](https://github.com/2021-gift/ChatBridge/releases/latest/download/windows-chat-cli.zip) · [正式版与 SHA-256](https://github.com/2021-gift/ChatBridge/releases/latest) · [版本记录](CHANGELOG.md) · [Agent 接入说明](windows-chat-cli/SKILL.md)
 
-本说明对应 0.5.0。下载链接指向最新公开发行版，使用前请核对 `--version`。桌面读取复用本机已登录客户端，无需拉机器人入群或搭建虚拟机。程序不提供发消息、登录、读取账号密码或打开客户端私有数据库的接口。部分操作会移动阅读位置、临时显示窗口或标记已读。
+ChatBridge 采用 [MIT License](LICENSE)。发行包同时保留其中第三方组件各自的许可文件与声明。
+
+本说明对应 0.5.1。下载链接指向最新公开发行版，使用前请核对 `--version`。桌面读取复用本机已登录客户端，无需拉机器人入群或搭建虚拟机。程序不提供发消息、登录、读取账号密码或打开客户端私有数据库的接口。部分操作会移动阅读位置、临时显示窗口或标记已读。
 
 ## 先试一次只读调用
 
