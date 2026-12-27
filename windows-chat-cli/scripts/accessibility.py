@@ -83,25 +83,27 @@ def at(node, path):
     return node
 
 
-def text_elements(root, budget):
+def text_elements(root, budget, *, omit=None):
     """Yield text controls without requesting their names. Bound even unstable trees."""
-    stack = [(root, 0)]
+    stack = [(root, 0, None)]
     while stack:
-        node, depth = stack.pop()
+        node, depth, parent = stack.pop()
         budget[0] -= 1
         if budget[0] < 0 or depth > 36:
             raise ValueError("tree_limit")
+        if omit and omit(node, parent, depth):
+            continue
         if node.accRole(0) == 41:
             yield node
         count = node.accChildCount
         if count < 0 or count > min(1000, budget[0]):
             raise ValueError("tree_limit")
         for index in range(count, 0, -1):
-            stack.append((at(node, (index,)), depth + 1))
+            stack.append((at(node, (index,)), depth + 1, node))
 
 
-def text_nodes(root, budget):
-    for node in text_elements(root, budget):
+def text_nodes(root, budget, *, omit=None):
+    for node in text_elements(root, budget, omit=omit):
         text = node.accName(0)
         if text and text.strip():
             yield node, text

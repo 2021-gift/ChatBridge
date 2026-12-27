@@ -222,12 +222,14 @@ class Policy:
             grants.add("window")
         if op == "search":
             grants.add("search")
-        if op in ("history", "latest") or (req.pages or 1) > 1:
+        if op in ("history", "latest") or (req.pages or 1) > 1 or req.sidebar_step:
             grants.add("scroll")
         if ((op in ("read", "history", "search", "list") and not req.count_only)
                 or (op == "latest" and req.app == "feishu")):
             grants.add("text")
         # No unguarded current chat under an explicit per-title rule.
+        if getattr(req, "from_chat", None):
+            self.require(req.app, {"read"}, target=req.from_chat)
         self.require(req.app, grants, target=req.name or req.expect, pages=req.pages,
                      directory=op == "list", window_only=op in ("status", "minimize", "restore"))
 

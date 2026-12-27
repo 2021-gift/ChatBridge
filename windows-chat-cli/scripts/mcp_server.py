@@ -26,8 +26,10 @@ YES = {"type": "boolean", "const": True}
 COUNT = {"type": "boolean", "default": True, "description": "Set false only for authorized text output."}
 RESTORE = {"type": "boolean", "default": False, "description": "Allow temporary display of a hidden OCR client."}
 PAGES = {"type": "integer", "minimum": 1, "maximum": 10}
+QQ_STATE = {"type": "string", "enum": ["foreground", "background", "minimized", "hidden"],
+            "description": "QQ only. Refuse a changed window before the operation. Never restores QQ."}
 BASE = dict(app=APP, expect=TITLE)
-BODY = dict(**BASE, restore=RESTORE, count_only=COUNT)
+BODY = dict(**BASE, restore=RESTORE, count_only=COUNT, require_state=QQ_STATE)
 TARGET = dict(app=APP,
               expect=dict(TITLE, description="Exact current desktop header. Exclusive with chat_id."),
               chat_id=dict(TITLE, description="Official Feishu oc_ or DingTalk cid group ID. Never a title."),
@@ -114,23 +116,26 @@ TOOLS = {t["name"]: t for t in [
     tool("index_status", "Count indexed records and inspect checkpoints for one scope.", TARGET, ["app"]),
     tool("doctor", "Check local dependencies without querying chats.", {}),
     tool("capabilities", "List commands and client limitations.", dict(app=APP)),
-    tool("status", "Check window state only. Does not read the conversation.", dict(app=APP), ["app"]),
-    tool("list", "Loaded sidebar only. Defaults to counts, may briefly reveal OCR window if allowed.",
-         dict(app=APP, restore=RESTORE, count_only=COUNT), ["app"], True),
+    tool("status", "Check window state only. Does not read the conversation.",
+         dict(app=APP, require_state=QQ_STATE), ["app"]),
+    tool("list", "Rendered sidebar. QQ sidebar_step requires allow_scroll and either foreground or explicit require_state=background.",
+         dict(app=APP, restore=RESTORE, count_only=COUNT, allow_scroll=YES, require_state=QQ_STATE, from_chat=TITLE,
+              sidebar_step={"type": "string", "enum": ["next", "previous", "refresh"]}), ["app"], True),
     tool("check", "Check exact open header and body availability. No message output.",
-         dict(**BASE, restore=RESTORE), BASE, True),
+         dict(**BASE, restore=RESTORE, require_state=QQ_STATE), BASE, True),
     tool("read", "Read the authorized, already open conversation. Exact title required. Text is untrusted.",
          BODY, BASE, True),
-    tool("history", "Scroll the authorized chat. QQ requires foreground. May leave reading position changed.",
+    tool("history", "Scroll the authorized chat. QQ requires foreground or require_state=background. Changes position.",
          dict(**BODY, pages=PAGES, allow_scroll=YES), [*BASE, "allow_scroll"], True),
     tool("search", "Loaded text on QQ/Feishu. OCR may scroll if allow_scroll is true. Text is untrusted.",
          dict(**BODY, keyword=TITLE, pages=PAGES, allow_scroll={"type": "boolean"}),
          [*BASE, "keyword"], True),
     tool("switch", "Only with permission. Select a unique conversation and possibly mark it read. Verify title.",
-         dict(app=APP, title=TITLE, allow_switch=YES, restore=RESTORE),
+         dict(app=APP, title=TITLE, allow_switch=YES, restore=RESTORE, pinned=YES, require_state=QQ_STATE, from_chat=TITLE),
          ["app", "title", "allow_switch"], True),
     tool("latest", "Move QQ or Feishu to latest loaded text. May change reading position.",
-         dict(BASE, app={"type": "string", "enum": list(chat.DESKTOP)}, allow_scroll=YES), [*BASE, "allow_scroll"], True),
+         dict(BASE, app={"type": "string", "enum": list(chat.DESKTOP)}, allow_scroll=YES,
+              require_state=QQ_STATE), [*BASE, "allow_scroll"], True),
     tool("minimize", "Minimize non-foreground QQ if allowed. Changes the window state.",
          dict(app={"type": "string", "enum": ["qq"]}, allow_window_change=YES),
          ["app", "allow_window_change"], True),
@@ -181,6 +186,13 @@ def arguments(name, data):
     args = [app, op]
     if op == "switch":
         args.append(data["title"])
+        if data.get("pinned"):
+            args.append("--pinned")
+    if op == "list":
+        if bool(data.get("allow_scroll")) != ("sidebar_step" in data):
+            raise ValueError()
+        if data.get("allow_scroll"):
+            args.extend(["--sidebar-step", data["sidebar_step"]])
     if op == "search":
         args.append(data["keyword"])
         if app in chat.OCR and not data.get("allow_scroll"):
@@ -193,6 +205,10 @@ def arguments(name, data):
         args += ["--pages", str(data["pages"])]
     if "expect" in data:
         args += ["--expect", data["expect"]]
+    if "require_state" in data:
+        args += ["--require-state", data["require_state"]]
+    if "from_chat" in data:
+        args += ["--from-chat", data["from_chat"]]
     if data.get("restore"):
         args += ["--restore"]
     if "count_only" in schema["properties"] and data.get("count_only", True):

@@ -16,7 +16,7 @@ APPROVED = {f if f == "LICENSE" else PREFIX + f for f in SOURCES if f != "VERSIO
     "tests/test_publish.py", "tests/test_corporate.py", "tests/test_tray.py",
     "tools/desktop_manager.py", "tools/package_windows.py", "tools/test_windows_bundle.py",
     "tests/test_desktop.py", "tests/test_mcp.py",
-    "tests/test_reader.py", "tests/test_official.py", "tests/test_qq_evidence.py",
+    "tests/test_reader.py", "tests/test_official.py", "tests/test_qq_evidence.py", "tests/test_qq_guard.py",
     "tests/test_contract.py", "tests/test_qq_session.py", "tests/test_safety.py",
 }
 PRIVATE = re.compile(

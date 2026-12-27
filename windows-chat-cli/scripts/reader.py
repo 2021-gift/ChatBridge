@@ -26,7 +26,9 @@ HINTS = {
 
 def failed(code, base=None):
     data = dict(base or {}, ok=False, error=code, code=code)
-    if data.get("click_attempted"):
+    if code in ("qq_unresponsive", "qq_cooling_down") or data.get("retry_after_seconds"):
+        data["next_action"] = "stop_batch_check_qq"
+    elif data.get("click_attempted"):
         data["next_action"] = "check_current_before_retry"
     elif code in HINTS:
         data["next_action"] = HINTS[code]

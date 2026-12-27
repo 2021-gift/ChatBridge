@@ -40,6 +40,10 @@ class View:
     def items(self):
         return dict(self.rows)
 
+    def sidebar_snapshot(self):
+        selected = self.active if self.selected(self.active) else None
+        return dict(self.rows), selected, set(self.rows)
+
     def anchor(self):
         return self.key
 
@@ -72,7 +76,7 @@ class View:
         self.post_read()
         return sample
 
-    def action(self, index, name):
+    def action(self, index, name, *, pinned=False):
         def click():
             self.clicks.append((index, name, self.now))
             self.invoke()
@@ -96,6 +100,28 @@ class View:
         self.active = "B"
         self.key = (202, (4, 5, 6))
         self.body = [["B1"], ["B2"], ["B3"]]
+
+
+class InputView(View):
+    """Model input arriving after a target switch has already been dispatched."""
+    def __init__(self):
+        super().__init__()
+        self.input_changed = False
+        self.allow_post_click_input = False
+
+    def state(self):
+        if self.input_changed and not self.allow_post_click_input:
+            raise Refused("user_intervened")
+        return self.mode
+
+    def action(self, index, name, *, pinned=False):
+        dispatch = super().action(index, name, pinned=pinned)
+
+        def click():
+            dispatch()
+            self.input_changed = True
+
+        return click
 
 
 class TransactionTests(unittest.TestCase):
@@ -150,8 +176,11 @@ class TransactionTests(unittest.TestCase):
                 blank()
             v.empty_aio = lambda: not v.active
             v.invoke = lambda: blank() if v.active else v.load_b()
-            self.assertTrue(v.run("switch", "B")["ok"])
-            self.assertEqual(len(v.clicks), 1 if initial else 2)
+            result = v.run("switch", "B")
+            self.assertEqual(result["ok"], initial)
+            if not initial:
+                self.assertEqual(result["code"], "switch_unconfirmed")
+            self.assertEqual(len(v.clicks), 1)
             self.assertFalse(v.reads)
 
     def test_empty_aio_bounded_and_guarded(self):
@@ -171,7 +200,7 @@ class TransactionTests(unittest.TestCase):
                         v.selected_name = lambda: "C"
             v.after = settle
             self.assertEqual(v.run("switch", "B")["ok"], case == "delayed")
-            self.assertEqual(len(v.clicks), 2 if case == "stuck" else 1)
+            self.assertEqual(len(v.clicks), 1)
             self.assertFalse(v.reads)
 
     def test_placeholder_never_authorizes_read(self):
@@ -191,6 +220,59 @@ class TransactionTests(unittest.TestCase):
             self.assertTrue(v.run("switch", target)["ok"])
             self.assertEqual(len(v.clicks), 1)
             self.assertFalse(v.reads)
+
+    def test_foreground_pinned_switch_recovers_unknown_current_once(self):
+        v = self.v
+        v.mode = "foreground"
+        v.active = None
+        v.is_empty = False
+        v.invoke = v.load_b
+        result = Session(v, v.wait).run("switch", "B", pinned=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["title"], "B")
+        self.assertEqual(len(v.clicks), 1)
+        self.assertFalse(v.reads)
+
+    def test_foreground_pinned_unknown_current_never_replays_uncertain_click(self):
+        v = self.v
+        v.mode = "foreground"
+        v.active = None
+        v.is_empty = False
+        result = Session(v, v.wait).run("switch", "B", pinned=True)
+        self.refused(result, "switch_unconfirmed")
+        self.assertEqual(len(v.clicks), 1)
+        self.assertFalse(v.reads)
+
+    def test_minimized_pinned_switch_with_unknown_current_does_not_click(self):
+        v = self.v
+        v.active = None
+        v.is_empty = False
+        result = Session(v, v.wait).run("switch", "B", pinned=True)
+        self.refused(result, "title_unavailable")
+        self.assertFalse(v.clicks or v.reads)
+
+    def test_confirmed_switch_survives_input_tick_and_reports_it(self):
+        v = InputView()
+        v.mode = "foreground"
+        v.active = None
+        v.is_empty = False
+        v.invoke = v.load_b
+        result = Session(v, v.wait).run("switch", "B", pinned=True)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["input_changed"])
+        self.assertEqual(result["title"], "B")
+        self.assertEqual(len(v.clicks), 1)
+
+    def test_input_before_click_still_aborts_without_action(self):
+        v = InputView()
+        v.mode = "foreground"
+        v.invoke = v.load_b
+        session = Session(v, v.wait)
+        v.input_changed = True
+        result = session.run("switch", "B", pinned=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "user_intervened")
+        self.assertFalse(v.clicks or v.reads)
 
     def test_missing_title_must_not_authorize_read_or_moving_selection(self):
         v = self.v

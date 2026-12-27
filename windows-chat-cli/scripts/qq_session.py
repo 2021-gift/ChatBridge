@@ -259,13 +259,53 @@ def unique(items, name):
     return hits[0]
 
 
+def sidebar_progress(previous, current, direction, previous_visible=(), current_visible=()):
+    """Verify either a virtual-list shift or an in-place viewport shift."""
+    def rows(snapshot):
+        items, _, pins = snapshot
+        if len(set(items.values())) != len(items):
+            raise Refused("ambiguous_title")
+        return [(label, i in pins) for i, label in items.items()]
+
+    a, b = rows(previous), rows(current)
+    if a == b:
+        before = tuple(previous_visible)
+        after = tuple(current_visible)
+        if not before or not after:
+            raise Refused("sidebar_stalled")
+        if before == after:
+            indices = sorted(previous[0])
+            if direction == "next" and after[-1] == indices[-1]:
+                return "end"
+            if direction == "previous" and after[0] == indices[0]:
+                return "start"
+            raise Refused("sidebar_stalled")
+        if direction == "next":
+            moved = after[0] >= before[0] and after[-1] > before[-1]
+        else:
+            moved = after[-1] <= before[-1] and after[0] < before[0]
+        common = set(before) & set(after)
+        if not moved or len(common) < 2:
+            raise Refused("sidebar_moved")
+        return None
+    if direction == "previous":
+        a, b = b, a
+    common = {label for label, _ in a} & {label for label, _ in b}
+    size = len(common)
+    if size < 2 or a[-size:] != b[:size]:
+        raise Refused("sidebar_moved")
+    return None
+
+
 class Session:
-    def __init__(self, view, sleep=time.sleep):
+    def __init__(self, view, sleep=time.sleep, *, background_opt_in=False):
         self.v = view
         self.sleep = sleep
         self.before = view.state()
+        self.background = background_opt_in and self.before == "background"
         self.initial_focus = view.focus()
         self.clicked = self.attempted = False
+        self.input_changed = False
         self.current = None
         self.scrolls = 0
         self.checks = 0
@@ -274,6 +314,7 @@ class Session:
         self.recheck = False
         self.capture_count = 0
         self.last_ids = ()
+        self.last_stamps = ()
         self.previous_ids = frozenset()
         self.previous_controls = frozenset()
         self.controls = ()
@@ -281,7 +322,8 @@ class Session:
     def guard(self):
         if self.before == "unavailable" or self.v.state() != self.before:
             raise Refused("window_changed")
-        self.changed |= self.v.focus() != self.initial_focus
+        if not self.background:
+            self.changed |= self.v.focus() != self.initial_focus
 
     def sample(self, *, refresh=False):
         self.guard()
@@ -310,6 +352,12 @@ class Session:
             raise Refused("title_unavailable")
 
     def confirm_sidebar(self, target):
+        if hasattr(self.v, "sidebar_snapshot"):
+            items, selected, _ = self.v.sidebar_snapshot()
+            unique(items, target)
+            if selected != target:
+                raise Refused("selection_unconfirmed")
+            return
         items = self.v.items()
         unique(items, target)
         if not self.v.selected(target):
@@ -326,10 +374,11 @@ class Session:
             # A renderer can replace the title and rows before their text catches up.
             # Do not expose either sample if the two observations disagree.
             controls = self.controls
+            stamps = self.last_stamps
             self.sleep(1.25 if self.clicked else 2.05)
             self.sample(refresh=True)
             again, new_anchor = self.capture(target)
-            if new_anchor != anchor or data != again or self.controls != controls:
+            if new_anchor != anchor or data != again or self.controls != controls or self.last_stamps != stamps:
                 raise Refused("pane_changed")
             self.recheck = False
         self.confirm_sidebar(target)
@@ -362,6 +411,9 @@ class Session:
         self.capture_count += 1
         data = self.v.blocks()
         self.last_ids = tuple(self.v.captured_ids)
+        self.last_stamps = tuple(getattr(self.v, "timestamp_indices", (None,) * len(data)))
+        if len(self.last_stamps) != len(data):
+            raise Refused("pane_changed")
         self.controls = self.v.rendered_controls
         if data and (not self.controls or len(self.controls) != len(set(self.controls))
                      or self.previous_controls.intersection(self.controls)):
@@ -377,10 +429,17 @@ class Session:
             raise Refused("no_text")
         return data, anchor
 
-    def open(self, name, items, *, recover=False):
-        """Only an explicit switch can reselect after a verified empty QQ panel."""
+    def open(self, name, items, *, recover=False, pinned=False, from_chat=None):
+        """An explicit foreground pinned switch can recover an unknown current title."""
         idx = unique(items, name)
         old = self.sample()
+        if from_chat:
+            if old != from_chat:
+                raise Refused("chat_changed")
+            observed, selected, _ = self.v.sidebar_snapshot()
+            if (observed != items or list(items.values()).count(old) > 1
+                    or selected != (old if old in items.values() else None)):
+                raise Refused("selection_unconfirmed")
         if old == name:
             self.stable_title(name)
             return
@@ -388,13 +447,23 @@ class Session:
             raise Refused("hidden_switch_unsupported")
         origin = None
         eligible = recover and self.before in ("minimized", "background")
+        unknown_pinned_foreground = pinned and recover and self.before == "foreground"
+
+        def prepare_action():
+            if pinned:
+                return self.v.action(idx, name, pinned=True)
+            return self.v.action(idx, name)
 
         def placeholder():
             return (eligible and self.v.empty_aio() and self.v.selected_name() is None
                     and self.v.anchor() is None and self.v.items() == items)
 
         blank = not old and placeholder()
-        pending = self.v.action(idx, name) if blank else None
+        # A scheduled run may start with QQ's named empty placeholder after login.
+        # A missing group title alone must never be taken as a blank conversation.
+        if pinned and not old and not blank and not unknown_pinned_foreground:
+            raise Refused("title_unavailable")
+        pending = prepare_action() if blank else None
         if not old and (blank or not self.v.empty()):
             if not recover:
                 raise Refused("title_unavailable")
@@ -407,10 +476,10 @@ class Session:
                 origin = self.v.selected_name()
                 if origin:
                     unique(self.v.items(), origin)
-                elif not (blank and placeholder()):
+                elif not (blank and placeholder()) and not unknown_pinned_foreground:
                     raise Refused("title_unavailable")
         # Never collect the previous group's text just to confirm a switch.
-        old_pane = self.v.anchor() if old or origin else None
+        old_pane = self.v.anchor() if old or origin or unknown_pinned_foreground else None
         if origin:
             self.sleep(.6)
             if (self.sample() or self.v.selected_name() != origin
@@ -423,7 +492,12 @@ class Session:
             # Reselecting the same row may legitimately keep the pane. Switch
             # returns no body and still requires a restored, stable header.
             old_pane = None
+        previous_rows = None
         if old_pane:
+            if hasattr(self.v, "pane_rows"):
+                previous_rows = frozenset(self.v.pane_rows())
+                if not previous_rows or self.v.anchor() != old_pane:
+                    raise Refused("pane_changed")
             self.previous_ids = frozenset(old_pane[1])
             if self.recheck:
                 self.previous_controls = frozenset(self.v.rendered_ids())
@@ -433,7 +507,7 @@ class Session:
             raise Refused("sidebar_moved")
         if origin and (self.v.selected_name() != origin or self.changed):
             raise Refused("sidebar_moved")
-        action = pending or self.v.action(idx, name)
+        action = pending or prepare_action()
         self.guard()
         if self.changed:
             raise Refused("foreground_changed")
@@ -443,48 +517,57 @@ class Session:
         self.current = None
         action()
         self.clicked = True
+        if hasattr(self.v, "allow_post_click_input"):
+            self.v.allow_post_click_input = True
+        if hasattr(self.v, "sidebar_barrier"):
+            self.sleep(.32)
+            self.guard()
+            self.v.sidebar_barrier(self.before)
         # WorkBuddy found that repeated root acquisition during an action could
         # prevent the renderer from settling. Only reacquire after a quiet period.
-        delays = (2, 3, 4, 5) if self.before in ("minimized", "background") else (2, 2, 3, 3)
-        # Require two consecutive positive observations, never just a missing title.
-        retry_allowed = eligible and bool(old) and not pending
-        seen_blank = False
-        for step, delay in enumerate(delays):
-            self.sleep(delay)
-            title = self.sample(refresh=True)
-            if title and title not in (old, origin, name):
-                raise Refused("chat_changed")
-            if retry_allowed:
-                empty = not title and placeholder()
-                if empty and seen_blank and step < len(delays) - 1:
+        delays = (.45, 1.4, 2.5, 4, 5) if hasattr(self.v, "sidebar_barrier") else (2, 3, 4, 5)
+
+        def confirm_dispatched_click():
+            # Require two consecutive positive observations, never just a missing title.
+            for delay in delays:
+                self.sleep(delay)
+                title = self.sample(refresh=True)
+                if title and title not in (old, origin, name):
+                    raise Refused("chat_changed")
+                if title != name:
+                    continue
+                anchor = self.v.anchor()
+                # A new row at either edge can also be an incoming message in the old chat.
+                if not anchor or not self.v.selected(name) or self.previous_ids.intersection(anchor[1]):
+                    continue
+                # QQ NT can reuse the outer pane. Require fresh, stable accessible
+                # row objects as well as disjoint message IDs before trusting that case.
+                fresh_rows = None
+                if old_pane and anchor[0] == old_pane[0]:
+                    if not previous_rows:
+                        continue
+                    fresh_rows = self.v.pane_rows()
+                    if (len(fresh_rows) != len(anchor[1]) or not fresh_rows
+                            or previous_rows.intersection(fresh_rows)):
+                        continue
+                self.sleep(.52 if hasattr(self.v, "sidebar_barrier") else 1.15)
+                second = self.sample()
+                if second and second not in (old, origin, name):
+                    raise Refused("chat_changed")
+                if second != name or not self.v.selected(name):
+                    continue
+                if anchor == self.v.anchor() and (not fresh_rows or self.v.pane_rows() == fresh_rows):
+                    unique(self.v.items(), name)
                     self.guard()
-                    if self.changed or self.sample() or not placeholder():
-                        raise Refused("sidebar_moved")
-                    # Reuse the original closure: it verifies row ID, index and name.
-                    action()
-                    retry_allowed = False
-                elif title == name or self.changed or (seen_blank and not empty):
-                    retry_allowed = False
-                seen_blank = empty
-            if title != name:
-                continue
-            anchor = self.v.anchor()
-            # A new row at either edge can also be an incoming message in the old chat.
-            if (not anchor or not self.v.selected(name) or self.previous_ids.intersection(anchor[1])
-                    or (old_pane and anchor[0] == old_pane[0])):
-                continue
-            self.sleep(1.15)
-            second = self.sample()
-            if second and second not in (old, origin, name):
-                raise Refused("chat_changed")
-            if second != name or not self.v.selected(name):
-                continue
-            if anchor == self.v.anchor():
-                unique(self.v.items(), name)
-                self.guard()
-                self.confirmed_pane = anchor
-                return
-        raise Refused("switch_unconfirmed")
+                    self.confirmed_pane = anchor
+                    return True
+            return False
+
+        if not confirm_dispatched_click():
+            # A click may still be queued inside QQ. Never replay it, even when
+            # the named placeholder is visible. A separate read-only check can
+            # establish the current selection after the UI settles.
+            raise Refused("switch_unconfirmed")
 
     def minimize(self):
         self.guard()
@@ -504,27 +587,36 @@ class Session:
     def history(self, title, pages):
         data = self.snapshot(title)
         initial, keys = len(data), self.last_ids
+        stamps = self.last_stamps
         added, stop = [], "page_limit"
         for _ in range(pages):
             self.confirm_sidebar(title)
             self.stable_title(title)
             self.guard()
+            position = self.v.scroll_position() if hasattr(self.v, "scroll_position") else None
             self.scrolls += 1
             self.v.scroll(False)
+            self.guard()
             self.v.refresh()
             self.stable_title(title)
             older = self.snapshot(title)
             extra, prefix, reason = merge_rows(older, self.last_ids, data, keys)
+            if self.last_stamps[len(prefix):] != stamps[:len(older)-len(prefix)]:
+                raise Refused("ambiguous_overlap")
+            stamps = self.last_stamps[:len(prefix)] + stamps
             keys = prefix + keys
             added.append(len(extra))
             if reason:
-                stop = reason
+                stop = ("no_movement" if reason == "no_new_text" and position is not None
+                        and position == self.v.scroll_position() else reason)
                 break
             data = extra + data
-        return dict(title=title, blocks=data, row_ids=list(keys), initial_count=initial, added=added,
+        return dict(title=title, blocks=data, row_ids=list(keys), timestamp_indices=list(stamps),
+                    initial_count=initial, added=added,
                     pages_read=1 + len(added), stop=stop, position_restored=None)
 
     def latest(self, title):
+        seen = set()
         for i in range(16):
             self.confirm_sidebar(title)
             self.stable_title(title)
@@ -535,44 +627,161 @@ class Session:
                 raise Refused("bottom_unconfirmed")
             if i == 15:
                 break
+            # A blocked renderer can keep exposing the same bottom row forever.
+            # Do not keep scrolling a stationary page, even if its HWND still responds.
+            if hasattr(self.v, "scroll_position"):
+                position = self.v.scroll_position()
+                if position in seen:
+                    raise Refused("bottom_unconfirmed")
+                seen.add(position)
             self.guard()
             self.scrolls += 1
             self.v.scroll(True)
+            self.guard()
             self.v.refresh()
         raise Refused("bottom_unconfirmed")
 
-    def operate(self, op, name=None, pages=1, expected=None):
+    def listing(self, items, direction, from_chat=None):
+        current = self.stable_title(optional=True)
+        if from_chat and current != from_chat:
+            raise Refused("chat_changed")
+        extra = {}
+
+        def consistent(snapshot, title):
+            items, selected, _ = snapshot
+            if not title:
+                return True
+            # The current conversation can remain open while its row is outside
+            # QQ's rendered virtual-list page. The header is then the authority.
+            if title not in items.values():
+                return selected is None
+            return selected == title
+
+        if hasattr(self.v, "sidebar_snapshot"):
+            first = self.v.sidebar_snapshot()
+            if first[0] != items:
+                raise Refused("sidebar_moved")
+            if from_chat and not consistent(first, current):
+                raise Refused("selection_unconfirmed")
+            if direction == "refresh":
+                if not hasattr(self.v, "sidebar_barrier"):
+                    raise Refused("scroll_unavailable")
+                self.guard()
+                self.v.sidebar_barrier(self.before)
+                self.v.refresh()
+                current = self.stable_title(optional=True)
+                if from_chat and current != from_chat:
+                    raise Refused("chat_changed")
+                first = self.v.sidebar_snapshot()
+                if (not consistent(first, current) or self.sample() != current
+                        or self.v.sidebar_snapshot() != first):
+                    raise Refused("selection_unconfirmed")
+                extra["sidebar_step"] = direction
+            elif direction:
+                if self.before != "foreground" and not self.background:
+                    raise Refused("foreground_required")
+                if (not current or len(set(items.values())) != len(items)
+                        or not consistent(first, current) or self.changed):
+                    raise Refused("sidebar_moved")
+                self.guard()
+                if self.changed:
+                    raise Refused("foreground_changed")
+                visible_before = self.v.visible_rows(first) if hasattr(self.v, "visible_rows") else ()
+                self.scrolls += 1
+                self.v.step_sidebar(first, direction, self.before)
+                if self.sample(refresh=True) != current:
+                    raise Refused("chat_changed")
+                if self.background and hasattr(self.v, "sidebar_barrier"):
+                    # QQ can translate the viewport while leaving the first row
+                    # unmounted until the next frame. Drain the rendered frame
+                    # once, without scrolling a row or issuing another click.
+                    self.guard()
+                    self.v.sidebar_barrier(self.before)
+                    self.sleep(.45)
+                    if self.sample(refresh=True) != current:
+                        raise Refused("chat_changed")
+                second = self.v.sidebar_snapshot()
+                visible_after = self.v.visible_rows(second) if hasattr(self.v, "visible_rows") else ()
+                self.sleep(.35)
+                if self.sample() != current or second != self.v.sidebar_snapshot():
+                    raise Refused("sidebar_moved")
+                if hasattr(self.v, "visible_rows") and visible_after != self.v.visible_rows(second):
+                    raise Refused("sidebar_moved")
+                if not consistent(second, current) or self.changed:
+                    raise Refused("chat_changed")
+                edge = sidebar_progress(first, second, direction, visible_before, visible_after)
+                first = second
+                extra["sidebar_step"] = direction
+                if edge:
+                    extra["sidebar_edge"] = edge
+            items, selected, pins = first
+            if selected:
+                extra["sidebar_selected"] = selected
+            extra["pinned_indices"] = list(pins)
+            if hasattr(self.v, "visible_rows"):
+                visible = self.v.visible_rows(first)
+                extra["visible_indices"] = list(visible)
+                if hasattr(self.v, "sidebar_gap") and self.v.sidebar_gap(first, visible):
+                    extra["sidebar_gap"] = True
+                    if extra.get("sidebar_edge") == "start":
+                        extra.pop("sidebar_edge")
+            if (direction in (None, "refresh") and not current and not selected and self.v.empty_aio()
+                    and self.v.anchor() is None and self.sample(refresh=True) is None
+                    and self.v.empty_aio() and first == self.v.sidebar_snapshot() and not self.changed):
+                extra["empty_panel_verified"] = True
+        elif direction:
+            raise Refused("scroll_unavailable")
+        else:
+            selected = current if current and self.v.selected(current) else None
+            if hasattr(self.v, "selected_name"):
+                selected = self.v.selected_name()
+                if selected:
+                    extra["sidebar_selected"] = selected
+        if not current or list(items.values()).count(current) != 1 or selected != current:
+            current = None
+        return dict(current=current, current_verified=bool(current), items=items, **extra)
+
+    def operate(self, op, name=None, pages=1, expected=None, *, pinned=False, sidebar_step=None, from_chat=None):
         self.guard()
+        if ((pinned and op != "switch") or (from_chat and op not in ("list", "switch")) or
+                (sidebar_step is not None and (op != "list" or sidebar_step not in ("next", "previous", "refresh")))):
+            raise Refused("invalid_action")
         if op not in ("check", "list", "switch", "read", "history", "latest", "minimize"):
             raise Refused("invalid_action")
         if op == "minimize":
             return self.minimize()
-        if op in ("history", "latest") and self.before != "foreground":
+        if (op in ("history", "latest") or sidebar_step) and self.before != "foreground" and not self.background:
             # Never click another conversation as a side effect of a rejected history request.
             raise Refused("foreground_required")
         items = self.v.items()
         if not items:
             raise Refused("sidebar_unavailable")
         if op == "list":
-            current = self.stable_title(optional=True)
-            if current and (list(items.values()).count(current) != 1 or not self.v.selected(current)):
-                current = None
-            return dict(current=current, current_verified=bool(current), items=items)
+            return self.listing(items, sidebar_step, from_chat)
         if expected and name:
             raise Refused("invalid_target")
         self.recheck = op in ("check", "read", "history")
         if name:
-            self.open(name, items, recover=op == 'switch')
+            if pinned:
+                observed, _, pins = self.v.sidebar_snapshot()
+                if observed != items or unique(observed, name) not in pins:
+                    raise Refused("not_pinned")
+            self.open(name, items, recover=op == "switch", pinned=pinned, from_chat=from_chat)
         elif op == "switch":
             raise Refused("target_required")
         title = self.stable_title(name or expected)
-        self.confirm_sidebar(title)
         if op == "switch":
+            self.confirm_sidebar(title)
             if self.confirmed_pane and self.v.anchor() != self.confirmed_pane:
                 raise Refused("pane_changed")
             if self.sample() != title or not self.v.anchor() or not self.v.selected(title):
                 raise Refused("switch_unconfirmed")
-            return dict(verified=True, title=title, switched=self.clicked, body_checked=False)
+            if pinned:
+                observed, selected, pins = self.v.sidebar_snapshot()
+                if selected != title or unique(observed, title) not in pins:
+                    raise Refused("not_pinned")
+            return dict(verified=True, title=title, switched=self.clicked,
+                        body_checked=False, pinned_verified=pinned)
         if op == "latest":
             return self.latest(title)
         if op == "history":
@@ -581,12 +790,15 @@ class Session:
                              self.before in ("background", "minimized"))
         if op == "check":
             return dict(conversations=len(items), blocks=len(data), minimized=self.before == "minimized")
-        return dict(title=title, blocks=data, row_ids=list(self.last_ids), added=[], stop=None)
+        return dict(title=title, blocks=data, row_ids=list(self.last_ids),
+                    timestamp_indices=list(self.last_stamps), added=[], stop=None)
 
     def run(self, *args, **kwargs):
         op = args[0]
         try:
             result = self.operate(*args, **kwargs)
+            if kwargs.get("from_chat"):
+                result["origin_verified"] = True
             after = self.v.state()
             if after != ("minimized" if op == "minimize" else self.before):
                 raise Refused("window_changed")
@@ -600,10 +812,15 @@ class Session:
             if self.attempted and not self.clicked and code == "accessibility_unavailable":
                 code = "click_unconfirmed"
             result = dict(ok=False, code=code, error=code)
-            try:
-                after = self.v.state()
-            except Exception:
-                after = "unavailable"
+            after = "unavailable"
+            if code != "qq_unresponsive":
+                try:
+                    after = self.v.state()
+                except Refused as error:
+                    if str(error) == "qq_unresponsive":
+                        result.update(code=str(error), error=str(error))
+                except Exception:
+                    pass
             if self.attempted:
                 result["next_action"] = "check_current_before_retry"
         try:
@@ -612,6 +829,7 @@ class Session:
             changed = None
         return dict(source="qq_msaa", window_before=self.before, window_after=after,
                     foreground_changed=changed,
+                    input_changed=bool(getattr(self.v, "input_changed", False)),
                     temporarily_restored=False, click_attempted=self.attempted, clicked=self.clicked,
                     title_checks=self.checks, captures=self.capture_count, scrolls=self.scrolls, **result)
 
@@ -731,6 +949,16 @@ class PreviewEvidence:
         return True
 
     @staticmethod
+    def _group_date_matches(e):
+        """Compare the preceding structural timestamp, retaining any visible minute."""
+        if (e["row_time"] is not None or not e.get("group_time")
+                or not e.get("independent_author") or e["avatar"] != e["sender"]):
+            return False
+        stamp = _preview_parse_time(e["card_time"], datetime.now())
+        return bool(stamp and
+                    qq042_time_matches(e["card_time"], e["group_time"]))
+
+    @staticmethod
     def _qq042_card_fallback(e):
         if not e["wrapper_ok"]:
             return False
@@ -747,12 +975,17 @@ class PreviewEvidence:
         # Multiple identical [image] placeholders are common in QQ NT. Require one
         # actual picture element per placeholder, in the latest row's body only.
         if e.get("image_count"):
+            grouped = PreviewEvidence._group_date_matches(e)
+            single = (grouped and e["image_count"] == 1
+                      and "mix-message__container--pic" in e["mix_classes"]
+                      and "mix-message__inner" in e["body_classes"])
             return (len(values) == e["image_count"] == e["element_count"]
-                    and 1 <= len(values) <= 31 and set(values) == {"[图片]"}
+                    and 1 <= len(values) <= 31
+                    and (set(values) == {"[图片]"} or (single and values == ["[动画表情]"]))
                     and not e["content"] and not e["body"] and e["avatar"] == sender
-                    and e["row_time"] is not None
-                    and qq042_time_matches(e["card_time"], e["row_time"])
-                    and all(not n or _preview_clean(n) == "[图片]" for n in e["semantic_names"]))
+                    and bool(_preview_parse_time(e["card_time"], datetime.now()))
+                    and (single or (bool(e["row_time"]) and qq042_time_matches(e["card_time"], e["row_time"])))
+                    and all(not n or _preview_clean(n) == values[0] for n in e["semantic_names"]))
         if len(values) != 1 or values[0] not in {
                 "[链接]", "[分享]", "[卡片]", "[图片]", "[文件]", "[视频]",
                 "[语音]", "[表情]", "[动画表情]", "【链接】", "【分享】", "【卡片】"}:
@@ -805,7 +1038,15 @@ class PreviewEvidence:
 
         if not e["anchor"] or not e["all_ids"]:
             return False
-        if tuple(e["anchor"][1]) != e["all_ids"]:
+        anchor_ids = tuple(e["anchor"][1])
+        stickers = e.get("silent_stickers", ())
+        cards = e.get("silent_cards", ())
+        if (not anchor_ids or len(set(anchor_ids)) != len(anchor_ids)
+                or anchor_ids[-1] != e["last_id"]
+                or set(cards).intersection(stickers)
+                or tuple(key for key in anchor_ids if key in cards) != cards
+                or tuple(key for key in anchor_ids if key in stickers) != stickers
+                or tuple(key for key in anchor_ids if key not in stickers and key not in cards) != e["all_ids"]):
             return False
         if e["all_ids"][-1] != e["last_id"]:
             return False
@@ -837,10 +1078,55 @@ class PreviewEvidence:
         if e["avatar"] and e["avatar"] != e["sender"]:
             return False
 
+        if e.get("inline_quote"):
+            # The latest client nests the quote in the message body. Compare only
+            # the entire new text. A match in a mention earlier in another block
+            # is harmless, but never accept the same ending or a quote-only hit.
+            body, quote = e["body"], e["inline_quote"]
+            if (not body or e["content"] != quote + body or not e["wrapper_ok"]
+                    or "reply-message__inner" not in e["body_classes"]
+                    or "reply-message__container" not in e["mix_classes"]
+                    or e["avatar"] != e["sender"] or not e["row_time"]
+                    or not qq042_time_matches(e["card_time"], e["row_time"])
+                    or not qq042_multiline_matches(e["snippets"], body)):
+                return False
+            text = tuple(map(qq042_normalize, body))
+            return (text == tuple(map(qq042_normalize, e["snippets"]))
+                    and "".join(text) not in _preview_clean("".join(quote))
+                    and not any(tuple(map(qq042_normalize, b[-len(text):])) == text
+                                for b in e["all_blocks"][:-1]))
+
         if PreviewEvidence._qq042_card_fallback(e):
             return True
 
-        # Ordinary text needs a matching timestamp and a distinct body.
+        if e.get("link_preview"):
+            # An attached link-info card may add its title and description.
+            # Require the entire independent link node, never a text prefix.
+            return bool(e["wrapper_ok"] and e["avatar"] == e["sender"] and e["row_time"]
+                        and qq042_time_matches(e["card_time"], e["row_time"])
+                        and e["element_count"] == 2 and e["content"] == e["body"]
+                        and len(e["body"]) > 1 and len(e["snippets"]) == 1
+                        and _preview_clean(e["body"][0]) == _preview_clean(e["snippets"][0])
+                        and _preview_text_ok(e["snippets"][0], minimum=12, distinct=6)
+                        and PreviewEvidence._qq042_unique_suffix(e))
+
+        # A badge on the last author may rule out the fast path. Use only
+        # exact text leaves with no reply, quote or embedded attachment.
+        if e["row_time"] is None and e.get("plain_text"):
+            text = tuple(map(_preview_clean, e["body"]))
+            full = "".join(text)
+            if (not text or not all(text) or not e["wrapper_ok"] or e["avatar"] != e["sender"]
+                    or not e.get("independent_author") or e["body"] != e["content"]
+                    or e["element_count"] != len(text) or text != tuple(map(_preview_clean, e["snippets"]))
+                    or not _preview_parse_time(e["card_time"], datetime.now())
+                    or not PreviewEvidence._qq042_unique_suffix(e)):
+                return False
+            if PreviewEvidence._group_date_matches(e):
+                return _preview_text_ok(full, minimum=2, distinct=2)
+            return (len(text) == 1 and not e.get("group_time") and _preview_text_ok(full)
+                    and not any(full in _preview_clean("".join(b)) for b in e["all_blocks"][:-1]))
+
+        # Other structured text needs a matching timestamp and a distinct body.
         if not e["body"] or e["row_time"] is None:
             return False
         if not qq042_time_matches(e["card_time"], e["row_time"]):
@@ -869,6 +1155,9 @@ def select_open_window(matches, expected):
                     and list(v.items().values()).count(expected) == 1]
             if len(hits) == 1:
                 return hits[0]
+        except Refused as error:
+            if str(error) == "qq_unresponsive":
+                raise
         except Exception:
             pass
     raise Refused("multiple_qq_windows" if matches else "sidebar_unavailable")

@@ -84,15 +84,21 @@ python scripts/chat.py wechat search "版本" --expect "项目组（20）" --pag
 | 窗口状态 | 读当前群、搜索 | 切到另一群 | `history` 和 `latest` |
 | --- | --- | --- | --- |
 | `hidden` 托盘隐藏 | 取决于控件是否保留 | 拒绝 | 拒绝 |
-| `minimized` 最小化 | 可尝试 | 可尝试 | 拒绝 |
-| `background` 后台 | 可尝试 | 可尝试 | 拒绝 |
+| `minimized` 最小化 | 可尝试 | 拒绝 | 拒绝 |
+| `background` 后台 | 可尝试 | 可尝试 | 仅显式传 `--require-state background` |
 | `foreground` 前台 | 可尝试 | 可尝试 | 可尝试 |
 
 - 用户要求保持隐藏时留在 `hidden`。若允许变为最小化，可执行 `python scripts/chat.py qq minimize`，核对 `verified=true` 和 `window_after=minimized`。该命令拒绝最小化用户正在使用的前台 QQ。它会改变窗口状态，不会自动收回托盘。
-- 最小化或后台切群通常点击一次，可能等待十几秒。若返回 switch_unconfirmed，先等待 3 秒并用 list 核对，禁止连续重放点击。标题丢失时仅显式 switch 能用稳定的唯一选中行或已确认的 QQ 空面板尝试恢复。连续确认空面板且焦点、侧栏和目标行不变时，命令内部最多补选同一行一次。切换后等 3 秒再用 read --expect 核对。摘要不同步时自动重验一次，仍失败请停止。
+- 完整批处理需要单独授权。仅在当前桌面使用唯一核实的 QQ 窗口，禁止强制激活或发送键鼠输入。若使用另行安装的 WorkBuddy 采集器，旧参数 `--foreground` 在新版中只允许临时显示后台窗口。成功后核对原会话与托盘或最小化状态。该采集器和个人群名单不随本技能分发。
+- QQ 按需渲染侧栏。`list` 默认不滚动，`sidebar_scope=rendered` 只包括当前渲染的行。`pinned_count` 是这几行中的置顶数量。允许读取名称时，按 `pinned_indices` 从 `items` 取名称。不能把这一页当作全部会话，也不能把名单中的其他行猜成置顶项。
+- 用户允许移动侧栏时，可执行 `python scripts/chat.py qq list --sidebar-step next` 或 `previous`。需要稳定的群标题和 `scroll` 权限。后台须加 `--require-state background`。托盘和最小化时拒绝移动。`--sidebar-step refresh` 请求刷新当前框架，不再滚动一行。MCP 需传 `sidebar_step` 和 `allow_scroll=true`，后台加 `require_state="background"`。未渲染的群标为未覆盖。出现 `sidebar_stalled`、`sidebar_moved` 或标题变化时停止。禁止自行发送滚轮消息或在循环中直接导入窗口适配器。
+- 获准批量切换置顶群时，使用 `python scripts/chat.py qq switch "示例项目组" --pinned`，MCP 对应 `chat_switch` 的 `pinned=true` 和 `allow_switch=true`。该模式在点击前后核实置顶状态，最多点击一次。成功需核对 `verified`、`pinned_verified` 和完整标题，再等 3 秒执行 `read --expect`。若前台批处理启动时 `current_verified=false`，可对唯一可见的授权置顶目标执行一次明确切换，随后核对标题、选中行和新消息面板。不可确认时停止，不重放点击，也不读取未确认内容。
+- 单条 QQ 命令用 `--require-state` 核对开始和结束状态。后台批量切换前须确认当前群或 `empty_panel_verified=true`。窗口被用户激活、`user_intervened` 或 `input_state_unknown` 时立即停止。不要在其他虚拟桌面执行点击或滚动。
+- 串行调用 QQ 的 `list`、`switch` 时，可加 `--from-chat "已核验的群名"`，MCP 使用 `from_chat`。标题变化时停止，成功返回 `origin_verified=true`。当 `sidebar_gap=true` 时，列表第一行上方仍有未加载区域，不能判定已到顶部。仅凭旧行号、空白坐标或名单顺序无法确定点击目标。
+- QQ 请求必须串行。收到 `window_busy` 等待原操作结束。`qq_not_running` 表示两次进程快照均无 QQ，`process_query_failed` 表示进程查询失败。遇到 `qq_unresponsive`、`backend_timeout`、`qq_cooling_down` 立即结束本轮，至少等 `retry_after_seconds` 指示的时间再检查客户端。不要自动恢复批次、重启 QQ、反复切换前台与最小化或重放点击。遇到 `window_changed`、`chat_changed`、`switch_unconfirmed` 或失败且 `click_attempted=true` 也须停止。切换无法确认或滚动停滞时也可能触发 60 秒暂停，遵守 `retry_after_seconds`，下一次操作前重新核对当前群。
 - QQ 只认带群人数标记的标题。私聊、页面未加载、重名、群已从列表移出都可能使核对失败。等待命令结束，不要并发高频轮询。`switch` 的 `body_checked=false` 表示只确认选择和面板。
 - 保留 WorkBuddy 反馈后的摘要、日期、嵌套时间、头像作者、徽章过滤、引用与空面板恢复。首次读取需两次采样稳定，核对标题、选中项、消息行、文本控件与末条摘要。检测到侧栏跨日未刷新时可校正一天的日期差。长消息可按完整的 120 个非空白字符摘要、发送人和时间核对（旧摘要只显示星期时要求星期一致且摘要至少含 24 种不同的文字或数字），若多群转发相同开头仍可能误判。检查 `preview_verification`。`image_count_verified` 只确认图片控件数和占位一致。`card_identity_only` 和 `system_identity_only` 只有有限证据，不能推断卡片内容。末条是过短的回复、无法核对的图片、截断摘要，或已翻到看不见最新内容的位置时，可能返回 `content_unconfirmed`。不要凭时间推测正文归属。客户端延迟渲染、重复内容和全新控件承载旧文字仍可能造成误判。
-- 若允许使用前台 QQ，可执行 `python scripts/chat.py qq history --expect "示例项目组" --pages 2`。该命令会移动阅读位置。需要回到底部时单独执行 `python scripts/chat.py qq latest --expect "示例项目组"` 并核对 `bottom=true`。不要为翻页主动抢占前台。
+- 获准滚动后用 `python scripts/chat.py qq history --expect "示例项目组" --pages 2`。需要回底时执行 `python scripts/chat.py qq latest --expect "示例项目组"`，核对 `bottom=true`。两条命令都默认要求前台，已允许后台操作时需分别追加 `--require-state background`。MCP 使用 `allow_scroll=true` 和相同的 `require_state`。若 `stop=no_movement`，停止上翻，不能把同一页当成新历史。`timestamp_indices` 与正文块逐一对应，整数是时间控件的零基位置，`null` 表示缺少独立时间，不能根据正文猜测时间。
 
 ## OCR 和窗口恢复
 

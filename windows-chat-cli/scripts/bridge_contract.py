@@ -23,6 +23,8 @@ CODES = set("""
     minimize_unconfirmed multiple_feishu_windows multiple_qq_windows no_overlap no_text
     no_visible_text node_missing ocr_failed open_target_in_feishu_first pane_changed
     pane_unconfirmed position_unconfirmed qq_not_running release_failed restore_limit
+    process_query_failed qq_unresponsive qq_cooling_down not_pinned sidebar_stalled
+    user_intervened input_state_unknown row_offscreen qq_requires_current_desktop
     restore_stalled restore_unconfirmed scroll_unavailable sidebar_layout_unconfirmed
     sidebar_moved sidebar_unavailable switch_title_mismatch switch_unconfirmed target_required
     title_mismatch title_not_visible title_unavailable title_unconfirmed tray_restore_unconfirmed
@@ -46,6 +48,16 @@ HINTS = {
     "foreground_required": "use_loaded_read_or_search",
     "hidden_switch_unsupported": "confirm_before_minimize",
     "window_busy": "wait_for_other_operation",
+    "process_query_failed": "check_desktop_session",
+    "qq_unresponsive": "stop_batch_check_qq",
+    "qq_cooling_down": "stop_batch_check_qq",
+    "not_pinned": "check_loaded_sidebar",
+    "sidebar_stalled": "stop_batch_check_qq",
+    "row_offscreen": "check_loaded_sidebar",
+    "qq_requires_current_desktop": "stop_batch_check_qq",
+    "user_intervened": "stop_batch_check_qq",
+    "input_state_unknown": "stop_batch_check_qq",
+    "backend_timeout": "check_current_before_retry",
     "agentmouse_busy": "wait_for_other_operation",
     "open_target_in_feishu_first": "check_open_conversation",
     "title_not_visible": "check_loaded_sidebar",
@@ -121,6 +133,8 @@ def result_schema(operation):
                  operation={"const": operation}, backend=backend, source=string, policy=string,
                  target_type={"enum": ["chat_id", "exact_header"]}, count_only=boolean,
                  code=string, error=string, next_action=string, observed_at=string,
+                  input_changed=boolean,
+                 retry_after_seconds={"type": "integer", "minimum": 1, "maximum": 60},
                  coverage=coverage, count=count, returned=count, matched=boolean)
     if operation in ("records", "index"):
         props.update(records=dict(type="array", items=row))
@@ -165,6 +179,12 @@ def text(value):
 def safe_fields(data):
     """Only these diagnostics are safe on failure or when a caller requests counts."""
     out = {}
+    seconds = data.get("retry_after_seconds")
+    if (data.get("code") in ("qq_unresponsive", "qq_cooling_down", "backend_timeout",
+                             "switch_unconfirmed", "click_unconfirmed", "chat_changed",
+                             "sidebar_stalled", "sidebar_moved", "bottom_unconfirmed")
+            and number(seconds) and 1 <= seconds <= 60):
+        out["retry_after_seconds"] = seconds
     if data.get("preview_verification") in ("preview_exact", "preview_structured",
                                             "card_identity_only", "system_identity_only", "image_count_verified"):
         out["preview_verification"] = data["preview_verification"]
@@ -174,13 +194,15 @@ def safe_fields(data):
         if isinstance(data.get(key), str) and data[key] in valid:
             out[key] = data[key]
     for key in ("minimized", "minimized_after", "temporarily_restored", "click_attempted",
-                "clicked", "foreground_changed", "current_verified", "controller_paused",
+                "clicked", "foreground_changed", "input_changed", "current_verified", "controller_paused",
                 "position_restored", "keyboard_focus_changed", "pointer_changed"):
         if key in data and (type(data[key]) is bool or data[key] is None):
             out[key] = data[key]
     for key in ("title_checks", "captures", "scrolls", "pages_requested", "pages_read"):
         if number(data.get(key)):
             out[key] = data[key]
+    if data.get("sidebar_edge") in ("start", "end"):
+        out["sidebar_edge"] = data["sidebar_edge"]
     for key in ("restore_error", "window_error", "stop"):
         value = data.get(key)
         if isinstance(value, str) and value in CODES | STOPS:
@@ -198,6 +220,9 @@ def failure(data, fallback="backend_error"):
     else:
         code = fallback
     hint = "check_current_before_retry" if fields.get("click_attempted") else HINTS.get(code)
+    if (code in ("qq_unresponsive", "qq_cooling_down", "user_intervened", "input_state_unknown")
+            or "retry_after_seconds" in fields):
+        hint = "stop_batch_check_qq"
     if hint:
         fields["next_action"] = hint
     return dict(ok=False, code=code, error=code, **fields)
@@ -245,6 +270,8 @@ def finish(app, op, result, *, expected=None, pages=None, count_only=False, keyw
     if "agentmouse_version" in data and isinstance(data["agentmouse_version"], str) and re.fullmatch(
             r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}", data["agentmouse_version"]):
         out["agentmouse_version"] = data["agentmouse_version"]
+    if app == "qq" and op in ("list", "switch") and data.get("origin_verified") is True:
+        out["origin_verified"] = True
     if op in ("switch", "minimize", "restore"):
         if data.get("verified") is not True:
             return reject("switch_unconfirmed" if op == "switch" else op + "_unconfirmed")
@@ -253,6 +280,8 @@ def finish(app, op, result, *, expected=None, pages=None, count_only=False, keyw
                 return reject("title_unavailable")
             out["title"] = data["title"]
             out["body_checked"] = app == "feishu"
+            if app == "qq" and data.get("pinned_verified") is True:
+                out["pinned_verified"] = True
         if op == "minimize" and out.get("window_after") != "minimized":
             return reject("minimize_unconfirmed")
         if op == "restore" and out.get("window_after") not in ("background", "foreground"):
@@ -300,6 +329,48 @@ def finish(app, op, result, *, expected=None, pages=None, count_only=False, keyw
             verified = sum(item == current for item in names) == 1
         out.update(count=len(items), scope="loaded_sidebar", unit="conversations",
                    current_verified=verified)
+        if app == "qq":
+            out["sidebar_scope"] = "rendered"
+            if data.get("sidebar_gap") is True:
+                if data.get("sidebar_edge") == "start" or not data.get("visible_indices"):
+                    return reject()
+                out["sidebar_gap"] = True
+            if data.get("empty_panel_verified") is True:
+                if current is not None or verified or data.get("scrolls"):
+                    return reject()
+                out["empty_panel_verified"] = True
+            if "pinned_indices" in data:
+                pins = data["pinned_indices"]
+                if (not isinstance(items, dict) or not isinstance(pins, list)
+                        or any(not number(i) or i < 1 or (str(i) not in items and i not in items) for i in pins)
+                        or sorted(set(pins)) != pins):
+                    return reject()
+                out["pinned_count"] = len(pins)
+                if not count_only:
+                    out["pinned_indices"] = pins
+            if "visible_indices" in data:
+                visible = data["visible_indices"]
+                if (not isinstance(items, dict) or not isinstance(visible, list)
+                        or any(not number(i) or i < 1 or (i not in items and str(i) not in items) for i in visible)
+                        or sorted(set(visible)) != visible
+                        or (visible and out.get("window_before") not in ("foreground", "background"))):
+                    return reject()
+                in_view = [i for i in data.get("pinned_indices", []) if i in visible]
+                out.update(visible_count=len(visible), visible_pinned_count=len(in_view))
+                if not count_only:
+                    out.update(visible_indices=visible, visible_pinned_indices=in_view)
+            step = data.get("sidebar_step")
+            if step is not None:
+                if (step not in ("next", "previous", "refresh") or out.get("scrolls") != int(step != "refresh")
+                        or out.get("window_before") not in ("foreground", "background")
+                        or (out.get("foreground_changed") and out.get("window_before") != "background")
+                        or out.get("click_attempted")
+                        or (out.get("sidebar_edge") is not None and
+                            out.get("sidebar_edge") != ("end" if step == "next" else "start" if step == "previous" else None))):
+                    return reject()
+                out["sidebar_step"] = step
+            elif out.get("scrolls"):
+                return reject()
         if not count_only:
             out.update(items=items, current=data["current"] if out["current_verified"] else None)
         else:
@@ -396,6 +467,13 @@ def finish(app, op, result, *, expected=None, pages=None, count_only=False, keyw
                     or len(set(ids)) != len(ids)):
                 return reject()
             out["row_ids"] = ids
+            if "timestamp_indices" in data:
+                indices = data["timestamp_indices"]
+                if (not isinstance(indices, list) or len(indices) != len(values)
+                        or any(i is not None and (type(i) is not int or not 0 <= i < len(block))
+                               for block, i in zip(values, indices))):
+                    return reject()
+                out["timestamp_indices"] = indices
     if expected is not None:
         out["expected_verified"] = True
     if "stop" not in out and "stop" in data and data["stop"] is None:

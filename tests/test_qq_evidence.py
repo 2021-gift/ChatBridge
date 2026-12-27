@@ -115,6 +115,126 @@ class EvidenceTests(unittest.TestCase):
                    dict(all_controls=(1, 1, 3)), dict(last_labels=("甲", "冲突文字")), dict(last_id="z")):
             self.assertFalse(self.accept(**kw))
 
+    def test_textless_stickers_must_account_for_exact_anchor_gaps(self):
+        kw = dict(anchor=(10, ("a", "s", "b")), silent_stickers=("s",))
+        self.assertTrue(self.accept(**kw))
+        for bad in (dict(silent_stickers=()), dict(silent_stickers=("a",)),
+                    dict(silent_stickers=("s", "x")), dict(anchor=(10, ("a", "b", "s"))),
+                    dict(anchor=(10, ("a", "s", "s", "b"))), dict(anchor=(10, ("a", "s", "x", "b")))):
+            self.assertFalse(self.accept(**dict(kw, **bad)))
+
+    def test_ark_card_gaps_cannot_hide_unknown_or_final_rows(self):
+        accepted = dict(anchor=(10, ("a", "x", "s", "y", "b")),
+                        silent_cards=("x", "y"), silent_stickers=("s",))
+        self.assertTrue(self.accept(**accepted))
+        for cards in ((), ("x",), ("x", "s", "y"), ("y", "x"), ("x", "x", "y"), ("x", "y", "b")):
+            self.assertFalse(self.accept(**dict(accepted, silent_cards=cards)))
+        self.assertFalse(self.accept(**dict(accepted, anchor=(10, ("a","x","s","b","y")))))
+        lib = adapter()
+        def node(kind, *children):
+            return SimpleNamespace(kind=kind, nodes=children, accChildCount=len(children))
+        lib.attributes.side_effect = lambda n: {"class": n.kind}
+        lib.at.side_effect = lambda n, path: n.nodes[path[0] - 1]
+        def tree(leaf, *extra):
+            item = node("ark-item-container", leaf)
+            wrap = node("message-content__wrapper", node("ark-msg-content-container", node("", item)))
+            return node("row", node("message", node("message-container", node("avatar-span"), wrap, *extra)))
+        empty = node("ark-view-message")
+        self.assertTrue(lib.QQ._silent_card(tree(empty)))
+        self.assertFalse(lib.QQ._silent_card(tree(node("ark-view-message", node("text")))))
+        self.assertFalse(lib.QQ._silent_card(tree(node("ark-view-message-unknown"))))
+        self.assertFalse(lib.QQ._silent_card(tree(empty, node("text"))))
+        self.assertFalse(lib.QQ._silent_card(tree(empty, node("message-content__wrapper"))))
+
+    def test_group_time_requires_exact_author_structure_and_minute(self):
+        shared = dict(row_time=None, independent_author=True, group_time="昨天 13:15")
+        pic = dict(shared, content=(), body=(), snippets=("[图片]",), image_count=1,
+                   mix_classes=("mix-message__container--pic",))
+        for case in (dict(shared, plain_text=True), pic, dict(pic, snippets=("[动画表情]",))):
+            self.assertTrue(self.accept(**case))
+            for bad in (dict(group_time="昨天 13:19"), dict(group_time="前天 13:15"),
+                        dict(independent_author=False), dict(avatar="乙"), dict(authors=("甲", "乙"))):
+                self.assertFalse(self.accept(**dict(case, **bad)))
+        for bad in (dict(mix_classes=("other",)), dict(body_classes=()), dict(element_count=2),
+                    dict(body=("其他文字",)), dict(semantic_names=("[文件]",))):
+            self.assertFalse(self.accept(**dict(pic, **bad)))
+
+    def test_link_preview_cannot_match_by_prefix_or_duplicate(self):
+        url = "https://example.invalid/report/abc123"
+        full = (url, "附加标题")
+        link = dict(link_preview=True, content=full, body=full, snippets=(url,), element_count=2)
+        self.assertTrue(self.accept(**link))
+        for bad in (dict(snippets=(url[:-1],)), dict(avatar=""), dict(row_time=None),
+                    dict(content=(url,)), dict(element_count=3), dict(snippets=("附加标题",)),
+                    dict(all_blocks=((url,), ("甲", "示例文字")))):
+            self.assertFalse(self.accept(**dict(link, **bad)))
+
+    def test_occluded_bottom_requires_exact_track_thumb_and_last_row(self):
+        lib = adapter()
+        def node(kind, y, h, state=0, *children):
+            return SimpleNamespace(kind=kind, nodes=children, accChildCount=len(children),
+                                   accState=lambda _:state, accLocation=lambda _:(10, y, 40, h))
+        lib.attributes.side_effect = lambda n: {"class": n.kind}
+        lib.at.side_effect = lambda n, path: n.nodes[path[0] - 1]
+        def check(offset=0, last=0, state=0x10000, track="v-scrollbar-track", thumb_state=0,
+                  scroll_state="background", pane_offset=0):
+            pane = node("pane", -900+pane_offset, 1000, state, node("last", 50+last, 50))
+            frame = node("q-scroll-view", 100, 300, 0, pane)
+            bar = node(track, 100, 300, 0, node("v-scrollbar-thumb", 340+offset, 60, thumb_state))
+            area = node("ml-area", 100, 300, 0, frame, bar)
+            view = object.__new__(lib.QQ)
+            view.scroll_state = scroll_state
+            view.get = {lib.CHAT:pane, lib.CHAT[:-1]:frame, lib.CHAT[:-2]:area}.__getitem__
+            view.message_id = Mock(return_value="1234567890")
+            return view.at_bottom()
+        self.assertTrue(check())
+        for kwargs in (dict(offset=-10), dict(last=9), dict(state=0), dict(track="unknown"),
+                       dict(thumb_state=0x8000), dict(scroll_state="foreground"), dict(pane_offset=-20)):
+            self.assertFalse(check(**kwargs))
+
+    def test_animated_sticker_requires_single_known_leaf(self):
+        lib = adapter()
+        def node(kind, *children):
+            return SimpleNamespace(kind=kind, nodes=children, accChildCount=len(children))
+        lib.attributes.side_effect = lambda n: {"class": n.kind}
+        lib.at.side_effect = lambda n, path: n.nodes[path[0] - 1]
+        def tree(*leaves):
+            inner = node("mix-message__inner", *leaves)
+            wrap = node("message-content__wrapper", node("mix-message__container--lottie-face", inner))
+            return node("ml-item", node("message", node("message-container", node("avatar-span"), wrap)))
+        self.assertTrue(lib.QQ._silent_sticker(tree(node("lottie"))))
+        for children in ((), (node("pic-element"),), (node("lottie"), node("lottie")),
+                         (node("lottie", node("unexpected")),)):
+            self.assertFalse(lib.QQ._silent_sticker(tree(*children)))
+
+    def test_inline_reply_checks_only_full_new_body(self):
+        kw = dict(content=("引用文字", "示例文字"), inline_quote=("引用文字",),
+                  body_classes=("reply-message__inner",), mix_classes=("reply-message__container",),
+                  all_blocks=(("示例文字", "后续"), ("甲", "引用文字", "示例文字")),
+                  last_labels=("甲", "引用文字", "示例文字"))
+        self.assertTrue(self.accept(**kw))
+        for bad in (dict(snippets=("引用文字",)), dict(avatar=""), dict(row_time=None),
+                    dict(body_classes=()), dict(mix_classes=()), dict(wrapper_ok=False),
+                    dict(content=("引用文字", "冲突文字")), dict(body=("冲突文字",)),
+                    dict(all_blocks=(("其他", "示例文字"), kw["all_blocks"][-1])),
+                    dict(inline_quote=("示例文字",), content=("示例文字", "示例文字"))):
+            self.assertFalse(self.accept(**dict(kw, **bad)))
+
+    def test_inline_reply_split_refuses_ambiguous_or_unrecognized_children(self):
+        lib = adapter()
+        def node(token, text, role=20):
+            return SimpleNamespace(token=token, text=text, accRole=lambda _: role)
+        quote = node("reply-element", ["引用内容"])
+        mention = node("text-element--at", ["示例文字"])
+        whitespace = node("", [], 41)
+        def split(nodes):
+            return lib.QQ._inline_reply(nodes, ["引用内容", "示例文字"], lambda n: n.text, lambda n: {n.token})
+        self.assertEqual(split([quote, mention, whitespace]), (("引用内容",), ("示例文字",)))
+        for nodes in ([quote], [mention, quote], [quote, quote, mention],
+                      [quote, node("unknown", ["示例文字"])], [quote, node("text-element", ["其他"])],
+                      [quote, mention, node("quote", [])]):
+            self.assertIsNone(split(nodes))
+
     def test_no_unconditional_identity_fallback_and_stable_resampling(self):
         lib = adapter()
         view = lib.QQ.__new__(lib.QQ)

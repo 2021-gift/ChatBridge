@@ -8,7 +8,7 @@ ChatBridge 把 QQ、微信、企业微信、飞书和钉钉的读取能力提供
 
 ChatBridge 采用 [MIT License](LICENSE)。发行包同时保留其中第三方组件各自的许可文件与声明。
 
-本说明对应 0.5.1。下载链接指向最新公开发行版，使用前请核对 `--version`。桌面读取复用本机已登录客户端，无需拉机器人入群或搭建虚拟机。程序不提供发消息、登录、读取账号密码或打开客户端私有数据库的接口。部分操作会移动阅读位置、临时显示窗口或标记已读。
+本地源码当前为 0.5.5。下载链接指向最新公开发行版，使用前请核对 `--version`。桌面读取复用本机已登录客户端，无需拉机器人入群或搭建虚拟机。程序不提供发消息、登录、读取账号密码或打开客户端私有数据库的接口。部分操作会移动阅读位置、临时显示窗口或标记已读。
 
 ## 先试一次只读调用
 
@@ -34,7 +34,7 @@ ChatBridge 采用 [MIT License](LICENSE)。发行包同时保留其中第三方�
 
 | 客户端 | 桌面默认来源与单位 | 收起到托盘 | 额外来源与限制 |
 | --- | --- | --- | --- |
-| QQ `qq` | MSAA 群聊文本块 | 控件仍在时可读当前群 | 只有带人数标记的群标题。翻页和回底需前台 |
+| QQ `qq` | MSAA 群聊文本块 | 控件仍在时可读当前群 | 只识别带人数的群标题。后台滚动须显式指定窗口状态 |
 | 微信 `wechat` | 本机 OCR 行 | OCR 需允许临时显示 | `--uia` 尝试读已打开的消息列表控件，失败后保持原状 |
 | 企业微信 `wxwork` | 本机 OCR 行 | 需允许临时显示 | 依赖窗口尺寸、缩放和布局 |
 | 飞书 `feishu` | UIA 或 MSAA 文本片段 | 控件仍在时可读已打开的聊天 | 用户授权的 `lark-cli` 可按会话 ID 和时间段读取消息 |
@@ -214,8 +214,12 @@ $cb = "$HOME/.local/bin/chatbridge-cli.cmd"
 ## 兼容桌面命令
 
 - 已打开目标时优先使用 `--expect`。它逐字核对当前标题，不会切换会话。支持 `check`、`read`、`history`、`search` 以及 QQ 和飞书的 `latest`。
+- QQ 的 `list` 只返回当前渲染行，`pinned_indices` 是其中的置顶行号，`visible_pinned_indices` 是可见的置顶行。计数无法推算置顶总数。用户允许移动侧栏时，`qq list --sidebar-step next` 或 `previous` 可单步移动。后台窗口还需要 `--require-state background`。相邻列表必须有至少两条顺序一致的重叠记录。`refresh` 仅请求刷新已可见的侧栏框架并重新核对，返回 `scrolls=0`。MCP 将 `sidebar_step` 与 `allow_scroll=true` 一起传入。
+- 获准切换置顶群时用 `qq switch "示例项目组" --pinned`，MCP 使用 `chat_switch` 的 `pinned=true` 和 `allow_switch=true`。只对唯一、可见的授权置顶项尝试一次点击。成功后再用 `read --expect` 单独核对正文。托盘和最小化状态拒绝切换。后台批量操作需要先核实起始群，或确认 `empty_panel_verified=true` 的空面板。点击结果不确定、窗口变化或侧栏错位时立即停止，不重放点击。
+- 串行调用 QQ 的 `list`、`switch` 时，可加 `--from-chat "已核验的群名"`，MCP 使用 `from_chat`。标题变化时停止，成功返回 `origin_verified=true`。当 `sidebar_gap=true` 时，列表第一行上方仍有未加载区域，不能判定已到顶部。仅凭旧行号、空白坐标或名单顺序无法确定点击目标。
+- 多个 Agent 的新版 QQ 请求在查找窗口前互斥。遇到 `qq_unresponsive`、`backend_timeout` 或 `qq_cooling_down` 时，停止本轮任务。客户端不响应、工作进程超时、已发出的切换无法确认或滚动停滞时会暂停 QQ 操作 60 秒，本机只写入空文件 `~/.local/share/chatbridge/qq-paused` 的时间戳。冷却结束后先确认 QQ 已恢复，勿自动重放点击。此机制不会重启 QQ，也无法保证客户端内部永远不会卡顿。
 - `list` 的 `items` 仅涵盖已加载或能完整识别的侧栏项。`current_verified=false` 表示无法把当前标题唯一对应到列表。
-- 切换可能标为已读，成功后会留在目标会话。一般只点击一次。QQ 后台或最小化时，显式 `switch` 若连续确认空面板、焦点和侧栏均稳定，最多补选同一行一次。QQ 和飞书的 `read "名称"`、`history "名称"` 也可能切换会话。重名、截断或目标不在列表时，先人工确认。
+- 切换可能标为已读，成功后会留在目标会话。一般只点击一次。最小化状态不切换。前台明确指定的唯一置顶目标可以从未知当前标题执行单次切换，只有标题、选中项和新面板都得到核验才报告成功。QQ 和飞书的 `read "名称"`、`history "名称"` 也可能切换会话。重名、截断或目标不在列表时，先人工确认。
 - 读取 OCR 客户端时，将 `switch` 返回的完整 `title` 用作后续 `--expect`。例如侧栏写着“项目组”，会话标题可能是“项目组（20）”。若人数或 OCR 识别结果变了，精确核对会拒绝输出。
 - `list`、`read`、`history` 和 `search` 均可加 `--count-only`，避免输出会话名和原文。程序仍需在本机处理对应内容。
 
@@ -231,7 +235,7 @@ python $cli wechat read --local-ocr --expect "项目组（20）" --restore
 
 ## 后台和托盘
 
-QQ 和飞书依赖客户端保留无障碍控件。QQ 目前只识别带群人数标记的标题。托盘隐藏时可尝试读取或搜索当前群，切到其他群前，若允许改变窗口状态，可运行 `python $cli qq minimize`。该命令拒绝最小化正在使用的前台 QQ，执行后不会自动隐藏。飞书收起或最小化后只能尝试读取已打开的会话。飞书读取时对正文和文本控件进行两次核对，即使本次没有主动切换也会检查。
+QQ 和飞书依赖客户端保留无障碍控件。QQ 目前只识别带群人数标记的标题。托盘隐藏时可尝试读取或搜索当前群，切群和翻页需要在当前桌面显示窗口。`qq minimize` 只改变显示状态，无法让最小化的 QQ 切群。飞书收起或最小化后只能尝试读取已打开的会话。飞书读取时对正文和文本控件进行两次核对，即使本次没有主动切换也会检查。
 
 QQ 保留 WorkBuddy 反馈后的空面板恢复、跨日日期、嵌套时间、多行摘要、头像作者、徽章过滤、引用正文识别和二次观察。首次读取需两次观察一致，并核对群标题、侧栏选中项、消息行、文本控件和末条摘要。`preview_verification` 表示核对方式。多图按占位数与实际图片控件数一致核对，不识别图片内容。卡片和系统提示可能只有控件及会话证据（`card_identity_only` 或 `system_identity_only`）。普通正文冲突不能仅因窗口稳定而通过。末条是“收到”等短回复、重复字符、无法确认的图片、截断摘要或当前停留在较早历史位置时，可能返回 `content_unconfirmed`。切换后若新旧控件重叠会停止。客户端重建控件时仍可能短暂展示旧内容，相同摘要也可能误判。重要信息请回到客户端核实。
 
@@ -257,7 +261,9 @@ python $cli dingtalk history --expect "示例项目组" --pages 2 --restore
 | `history --pages N` | 额外翻 N 批，默认 1，视图最多 N+1 | 含起始屏，默认 3 屏 |
 | 位置恢复 | 不自动恢复。飞书 `latest` 仅滚动到最后一个已加载控件 | 尝试恢复，核对 `position_restored=true` |
 
-`--pages` 的范围是 1 到 10。QQ 在非前台状态调用 `history`、`latest` 会直接返回 `foreground_required`，不会先点击群聊。搜索忽略空白、全半角和大小写，跨行可能漏检。查看 `coverage.views`、`coverage.scanned` 和 `coverage.stop` 判断实际范围。`found=false` 只代表本次没有命中。页数无法证明读完某个时间段或全部未读消息。
+`--pages` 的范围是 1 到 10。QQ 的 `history` 和 `latest` 默认要求前台。用户已允许后台滚动时，显式传 `--require-state background`，MCP 使用 `require_state="background"` 和 `allow_scroll=true`。命令不会把隐藏或最小化窗口恢复到后台。使用 `--expect` 固定当前群，避免意外切换。
+
+QQ 的 `read` 与 `history` 在输出正文时可返回与 `blocks` 一一对应的 `timestamp_indices`。每个整数是该块时间控件在数组中的零基位置，`null` 表示没有独立时间标签。正文中的日期不能代替控件时间。`stop=no_movement` 表示滚动前后位置和已读内容未变，应结束本次上翻。查看 `coverage.views`、`coverage.scanned` 和 `coverage.stop` 判断实际范围，页数无法证明读完某个时间段。搜索忽略空白、全半角和大小写，跨行可能漏检。`found=false` 只代表本次没有命中。
 
 ## 依赖和适配
 

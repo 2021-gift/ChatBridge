@@ -46,6 +46,8 @@ HELP = """ChatBridge - one JSON object per operation. Usage:
   --uia is an explicit WeChat current-chat read. --pages on desktop requests scrolling.
   chat.py APP status   (no reveal, click, scroll, screenshot or body output)
   chat.py qq|feishu check|list
+  chat.py qq list [--sidebar-step next|previous|refresh]
+  chat.py qq switch TITLE [--pinned] [--from-chat TITLE]
   chat.py qq|feishu read [TITLE] | switch TITLE
   chat.py qq|feishu history [TITLE] [--pages 1-10] | latest
   chat.py qq|feishu search KEYWORD
@@ -64,8 +66,13 @@ Options:
   --count-only     omit names and text from list, read, history and search.
   --local-ocr      WeChat check/read/history/search using native Windows OCR.
   --json           optional. Operations already return JSON.
+  QQ list reports only rendered rows. next/previous request one scroll.
+  refresh rechecks the frame. --pinned allows one click on a pinned row.
+  QQ list/switch --from-chat TITLE stops if the current chat changed.
+  QQ --require-state foreground|background|minimized|hidden checks the
+  required state before operating. It never changes the window to match.
   QQ and Feishu search only loaded text. History requests additional batches
-  (default 1). QQ history/latest need foreground. Minimize changes window state.
+  (default 1). QQ scrolling requires foreground or --require-state background. Minimize changes window state.
   OCR pages include the starting view (default 3). Search stops on first
   matching view unless --all. Check position_restored and window_after.
   --restore may briefly show the window. Standalone restore leaves it visible.
@@ -89,6 +96,10 @@ class Request:
     restore: bool = False
     scan_all: bool = False
     local_ocr: bool = False
+    pinned: bool = False
+    sidebar_step: str | None = None
+    require_state: str | None = None
+    from_chat: str | None = None
 
 
 def unsafe_string(value):
@@ -141,6 +152,18 @@ def parse(args):
             req.expect = argument(rest.pop(0))
         elif option == "--count-only" and op in ("read", "search", "history", "list"):
             req.count_only = True
+        elif option == "--pinned" and app == "qq" and op == "switch":
+            req.pinned = True
+        elif option == "--from-chat" and app == "qq" and op in ("list", "switch") and rest:
+            req.from_chat = argument(rest.pop(0))
+        elif option == "--require-state" and app == "qq" and op != "minimize" and rest:
+            req.require_state = rest.pop(0)
+            if req.require_state not in ("foreground", "background", "minimized", "hidden"):
+                raise Usage("Invalid required QQ window state")
+        elif option == "--sidebar-step" and app == "qq" and op == "list" and rest:
+            req.sidebar_step = rest.pop(0)
+            if req.sidebar_step not in ("next", "previous", "refresh"):
+                raise Usage("Use --sidebar-step next, previous or refresh")
         elif option == "--local-ocr" and app == "wechat" and op in ("check", "read", "history", "search"):
             req.local_ocr = True
         elif option == "--restore" and app in OCR and op not in ("status", "restore"):
@@ -175,14 +198,20 @@ def capabilities(app=None):
                             page_unit="additional_batches" if desktop else "views_including_first",
                             default_pages=1 if desktop else 3, max_pages=10,
                             tray="loaded_only" if desktop else "explicit_temporary_restore",
-                            switch_states=(["foreground", "background", "minimized"] if key == "qq"
-                                           else ["foreground", "background"]),
-                            foreground_required=["history", "latest"] if key == "qq" else [],
+                            switch_states=["foreground", "background"],
+                            foreground_required=[],
                             local_ocr_option=["check", "read", "history", "search"] if key == "wechat" else [],
                             exact_header_guard=True,
                             expect=["check", "read", "history", "search"] + (["latest"] if desktop else []),
                             may_mark_read=["switch"] + (["read_with_title", "history_with_title"] if desktop else []),
                             on_current_virtual_desktop_for_switch=key == "dingtalk")
+        if key == "qq":
+            clients[key].update(sidebar_scope="rendered", sidebar_step=["next", "previous", "refresh"],
+                                sidebar_step_requires_foreground=False, sidebar_edges=True, require_state=True,
+                                scroll_states=["foreground", "background"], on_current_virtual_desktop_for_switch=True,
+                                background_scroll_requires_state=True, visible_pinned_indices=True,
+                                pinned_switch=True, cooldown_seconds=60, timestamp_indices=True,
+                                from_chat=True, sidebar_gap=True)
     return dict(ok=True, version=VERSION, apps=clients, sends_messages=False,
                 reader=dict(schema=RECORD_SCHEMA, operations=OPERATIONS, default_output="counts",
                             schema_command="schema", official_page_size=50, default_official_pages=1,
@@ -253,10 +282,20 @@ def desktop_process(req, args):
     if not ((BASE / "uia-deps" / "comtypes" / "__init__.py").is_file()
             or importlib.util.find_spec("comtypes")):
         return dict(ok=False, code="missing_dependency", error="Install comtypes==1.5.0"), 2
+    if req.app == "qq":
+        from qq_guard import guarded_request, worker_timeout
+        limit = worker_timeout(req.command, req.pages, bool(req.name))
+        # A sidebar step causes an IA2 action even though its public verb is list.
+        command = "sidebar_step" if req.sidebar_step else req.command
+        return guarded_request(lambda: _desktop_worker(req, args, limit), command=command)
+    return _desktop_worker(req, args, 50 + 10 * (req.pages or 1))
+
+
+def _desktop_worker(req, args, timeout):
     flags = (["-E"] if sys.flags.ignore_environment else []) + (["-s"] if sys.flags.no_user_site else [])
     result = subprocess.run([sys.executable, "-B", *flags, "-X", "utf8", BASE / "probe.py"],
                             input=json.dumps(args).encode("ascii"), capture_output=True,
-                            timeout=50 + 10 * (req.pages or 1),
+                            timeout=timeout,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
         data = json.loads(result.stdout)
@@ -273,14 +312,25 @@ def desktop_process(req, args):
         if (data.get("source") not in sources
                 or data.get("window_before") not in valid_state
                 or data.get("window_after") not in valid_state
+                or (req.require_state and (data["window_before"] != req.require_state
+                                           or data["window_after"] != req.require_state))
                 or data.get("temporarily_restored") is not False
                 or (req.command != "status" and any(type(data.get(k)) is not bool
                                                    for k in ("click_attempted", "clicked")))
                 or (data.get("click_attempted") and not req.name)
                 or (data.get("click_attempted", False) is not data.get("clicked", False))
                 or (req.command == "switch" and data.get("switched") is not data.get("clicked"))
-                or (req.app == "qq" and req.command in ("history", "latest")
-                    and data["window_before"] != "foreground")):
+                or (req.app == "qq" and req.command == "list" and
+                    (data.get("scrolls", 0) != int(req.sidebar_step in ("next", "previous")) or
+                     data.get("sidebar_step") != req.sidebar_step or
+                     (data.get("sidebar_edge") is not None and
+                      data.get("sidebar_edge") != ("end" if req.sidebar_step == "next" else
+                                                   "start" if req.sidebar_step == "previous" else None))))
+                or (req.pinned and data.get("pinned_verified") is not True)
+                or (req.from_chat and data.get("origin_verified") is not True)
+                or (req.app == "qq" and (req.command in ("history", "latest") or req.sidebar_step)
+                    and data["window_before"] != "foreground"
+                    and not (req.require_state == data["window_before"] == "background"))):
             return dict(ok=False, error="invalid_response"), 4
     return data, result.returncode
 

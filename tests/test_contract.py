@@ -301,6 +301,7 @@ class EntryTests(unittest.TestCase):
             with self.assertRaises(chat.Usage):
                 chat.stdin_args(BytesIO(raw))
 
+    @patch("qq_guard.guarded_request", new=lambda work, **kwargs: work())
     def test_worker_invalid_exit_shape_or_wire_version(self):
         row = dict(payload("qq"), app="qq", operation="read", version=VERSION)
         for stdout, code in ((b"invalid", 0), (b"{}", 0), (json.dumps(row).encode(), 4),
@@ -313,6 +314,7 @@ class EntryTests(unittest.TestCase):
                 self.assertEqual(result["code"], "invalid_response")
                 self.assertNotIn("blocks", result)
 
+    @patch("qq_guard.guarded_request", new=lambda work, **kwargs: work())
     def test_worker_must_report_the_expected_source_state_and_click_intent(self):
         row = dict(payload("qq"), app="qq", operation="read", version=VERSION, source="qq_msaa",
                    temporarily_restored=False, click_attempted=False, clicked=False)
